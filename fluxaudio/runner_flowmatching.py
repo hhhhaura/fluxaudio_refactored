@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 import torch
-import torch.distributed
+import torch.distributed as distributed
 import torch.optim as optim
 from av_bench.evaluate import evaluate
 from av_bench.extract import extract
@@ -47,7 +47,8 @@ class RunnerFlowMatching:
         if self.use_wandb and local_rank == 0: 
             wandb.init(
                 project = "FluxAudio", 
-                name = cfg.exp_id, 
+                name = cfg.exp_id,
+                dir = "exps/wandb",
             )
 
         self.seq_cfg = CONFIG_16K
@@ -56,32 +57,53 @@ class RunnerFlowMatching:
         self.sample_rate = self.seq_cfg.sampling_rate
         self.duration_sec = self.seq_cfg.duration
 
-        if cfg['text_encoder_name'] == 'clip': 
-            empty_string_feat = torch.load('./weights/empty_string.pth', weights_only=True)[0] 
-            log.info('Loading empty string feature from ./weights/empty_string.pth for CLIP ...')
-        elif cfg['text_encoder_name'] == 't5': 
-            empty_string_feat = torch.load('./weights/empty_string_t5.pth', weights_only=True)[0] 
-            empty_string_feat_c = torch.load('./weights/empty_string_t5_c.pth',  weights_only=True)[0]
-            log.info('Loading empty string feature from ./weights/empty_string_t5.pth and ./weights/empty_string_t5_c.pth for T5')
-        elif cfg['text_encoder_name'] == 't5_clap': 
-            empty_string_feat = torch.load('./weights/empty_string_t5.pth', weights_only=True)[0]
-            empty_string_feat_c = torch.load('./weights/empty_string_clap_c.pth',  weights_only=True)[0]
-            log.info('Loading empty string feature from ./weights/empty_string_t5.pth and ./weights/empty_string_clap_c.pth for T5 and CLAP')
-        elif cfg['text_encoder_name'] == 't5_clap_cat':
-            empty_string_feat = torch.load('./weights/empty_string_t5.pth', weights_only=True)[0]
-            empty_string_feat_c = torch.load('./weights/empty_string_clap_c.pth',  weights_only=True)[0]
-            empty_string_feat_c = torch.cat([empty_string_feat.mean(dim=-2), empty_string_feat_c], dim=-1)
-            log.info('Loading empty string feature from ./weights/empty_string_t5.pth and ./weights/empty_string_clap_c.pth for T5 and CLAP, concating condition features ... ')
-        else: 
-            raise NotImplementedError(f'Encoder {cfg["text_encoder_name"]} not implemented')
+        # Load empty string features from encoder config paths
+        if not hasattr(cfg.encoder, 'empty_string_paths'):
+            raise ValueError(f"Encoder {cfg.encoder.name} missing 'empty_string_paths' in config")
         
-        self.network = DDP(get_flux_audio(cfg.model,
-                                          latent_mean=latent_mean,
-                                          latent_std=latent_std,
-                                          empty_string_feat=empty_string_feat,
-                                          empty_string_feat_c=empty_string_feat_c,  
-                                          use_rope=cfg.use_rope,
-                                          text_c_dim=cfg.data_dim.text_c_dim).cuda(),
+        empty_string_paths = cfg.encoder.empty_string_paths
+        seq_cond_path = empty_string_paths.seq_cond
+        glob_cond_path = empty_string_paths.glob_cond
+        
+        # Load sequence conditioning empty string features
+        empty_seq_cond = torch.load(seq_cond_path, weights_only=True)[0].squeeze(0)
+        log.info(f'Loading empty string seq_cond from {seq_cond_path}')
+        
+        # Load global conditioning empty string features (if applicable)
+        if glob_cond_path is not None:
+            empty_glob_cond = torch.load(glob_cond_path, weights_only=True)[0].squeeze(0)
+            log.info(f'Loading empty string glob_cond from {glob_cond_path}')
+            
+            # Special handling for t5_clap_cat: concatenate T5 pooled with CLAP
+            if cfg.encoder.name == 't5_clap_cat':
+                empty_glob_cond = torch.cat([empty_seq_cond.mean(dim=-2), empty_glob_cond], dim=-1)
+                log.info('Concatenating T5 pooled and CLAP empty string features for t5_clap_cat')
+        else:
+            empty_glob_cond = None
+            log.info('No global conditioning for this encoder')
+        
+        # Build model kwargs from merged configs
+        model_kwargs = {
+            'latent_mean': latent_mean,
+            'latent_std': latent_std,
+            'empty_seq_cond': empty_seq_cond,
+            'empty_glob_cond': empty_glob_cond,
+        }
+        
+        # Add model architecture parameters from cfg.model
+        for key in ['latent_dim', 'hidden_dim', 'depth', 'fused_depth', 
+                    'num_heads', 'mlp_ratio', 'latent_seq_len', 'use_rope']:
+            if hasattr(cfg.model, key):
+                model_kwargs[key] = getattr(cfg.model, key)
+        
+        # Add conditioning dimensions from cfg.data_dim (merged from encoder config in train.py)
+        for key in ['seq_cond_dim', 'seq_cond_seq_len', 'glob_cond_dim']:
+            if hasattr(cfg.data_dim, key):
+                model_kwargs[key] = getattr(cfg.data_dim, key)
+        
+        self.network = DDP(get_flux_audio(cfg.model.name,
+                                          config_path=None,  # Don't load from file, use merged config
+                                          **model_kwargs).cuda(),
                            device_ids=[local_rank],
                            broadcast_buffers=False)
 
@@ -103,24 +125,33 @@ class RunnerFlowMatching:
         self.rng = torch.Generator(device='cuda')
         self.rng.manual_seed(cfg['seed'] + local_rank)
 
-        text_encoder_name = cfg['text_encoder_name']
+        text_encoder_name = cfg.encoder.name
         
-        if mode == '16k':  
+        # Use merged encoder config from cfg.encoder instead of loading from file
+        encoder_kwargs = {
+            'encoder_name': text_encoder_name,
+            'enable_conditions': True,
+            'mode': mode,
+            'need_vae_encoder': False,
+            'encoder_config_path': None,  # Don't load from file, use merged config
+        }
+        # Pass merged encoder config directly
+        if hasattr(cfg, 'encoder'):
+            encoder_kwargs['encoder_config'] = cfg.encoder
+        
+        # Get audio encoder checkpoints from merged audio_encoders config
+        audio_mode = cfg.get('audio_encoder_mode', '16k')
+        if audio_mode == '16k':  
             self.features = FeaturesUtils(
-                tod_vae_ckpt=cfg['vae_16k_ckpt'],
-                bigvgan_vocoder_ckpt=cfg['bigvgan_vocoder_ckpt'],
-                encoder_name=text_encoder_name,
-                enable_conditions=True,
-                mode=mode,
-                need_vae_encoder=False,
+                tod_vae_ckpt=cfg.audio_encoders['vae_16k'],
+                bigvgan_vocoder_ckpt=cfg.audio_encoders['bigvgan_vocoder'],
+                **encoder_kwargs
             )
-        elif mode == '44k':
+        elif audio_mode == '44k':
             self.features = FeaturesUtils(
-                tod_vae_ckpt=cfg['vae_44k_ckpt'],
-                encoder_name=text_encoder_name, 
-                enable_conditions=True,
-                mode=mode,
-                need_vae_encoder=False,
+                tod_vae_ckpt=cfg.audio_encoders['vae_44k'],
+                bigvgan_vocoder_ckpt=cfg.audio_encoders['bigvgan_vocoder'],
+                **encoder_kwargs
             )
         self.features = self.features.cuda().eval()
 
@@ -226,10 +257,10 @@ class RunnerFlowMatching:
 
         samples = torch.rand(bs, device=x1.device, generator=self.rng)
         null_text = (samples < self.null_condition_probability)
-        text_f[null_text] = self.network.module.empty_string_feat
+        text_f[null_text] = self.network.module.empty_seq_cond
 
         null_text_c = (samples < self.null_condition_probability)
-        text_f_c[null_text_c] = self.network.module.empty_string_feat_c  
+        text_f_c[null_text_c] = self.network.module.empty_glob_cond  
 
         pred_v = self.network(xt, text_f, text_f_c, t)
         loss = self.fm.loss(pred_v, x0, x1)
@@ -255,10 +286,10 @@ class RunnerFlowMatching:
 
         samples = torch.rand(bs, device=x1.device, generator=self.rng)
         null_text = (samples < self.null_condition_probability)
-        text_f[null_text] = self.network.module.empty_string_feat
+        text_f[null_text] = self.network.module.empty_seq_cond
 
         null_text_c = (samples < self.null_condition_probability)
-        text_f_c[null_text_c] = self.network.module.empty_string_feat_c
+        text_f_c[null_text_c] = self.network.module.empty_glob_cond
 
         pred_v = self.network(xt, text_f, text_f_c, t)
 
@@ -273,8 +304,8 @@ class RunnerFlowMatching:
 
         self.enter_train()
         with torch.amp.autocast('cuda', enabled=self.use_amp, dtype=torch.bfloat16):
-            text_f = data['text_features'].cuda(non_blocking=True)
-            text_f_c = data['text_features_c'].cuda(non_blocking=True)
+            text_f = data['seq_cond'].cuda(non_blocking=True)
+            text_f_c = data['glob_cond'].cuda(non_blocking=True)
             a_mean = data['a_mean'].cuda(non_blocking=True)
             a_std = data['a_std'].cuda(non_blocking=True)
 
@@ -357,6 +388,9 @@ class RunnerFlowMatching:
                 self.log.warning(f'Error in extra logging: {e}')
                 if self.cfg.debug:
                     raise
+        
+        # Clear cache after extra logging to free inference tensors
+        torch.cuda.empty_cache()
 
         save_copy = it in self.save_copy_iterations
 
@@ -372,8 +406,8 @@ class RunnerFlowMatching:
     def validation_pass(self, data, it: int = 0):
         self.enter_val()
         with torch.amp.autocast('cuda', enabled=self.use_amp, dtype=torch.bfloat16):
-            text_f = data['text_features'].cuda(non_blocking=True)
-            text_f_c = data['text_features_c'].cuda(non_blocking=True)
+            text_f = data['seq_cond'].cuda(non_blocking=True)
+            text_f_c = data['glob_cond'].cuda(non_blocking=True)
             a_mean = data['a_mean'].cuda(non_blocking=True)
             a_std = data['a_std'].cuda(non_blocking=True)
 
@@ -385,7 +419,9 @@ class RunnerFlowMatching:
 
             self.val_integrator.add_binned_tensor('binned_loss', loss, t)
             self.val_integrator.add_dict({'loss': mean_loss})
-
+        
+        # Clear cache after validation to free memory
+        torch.cuda.empty_cache()
         self.log.data_timer.start()
         return mean_loss.detach().float()
 
@@ -398,8 +434,8 @@ class RunnerFlowMatching:
                        save_eval: bool = True) -> Path:
         self.enter_val()
         with torch.amp.autocast('cuda', enabled=self.use_amp, dtype=torch.bfloat16):
-            text_f = data['text_features'].cuda(non_blocking=True)
-            text_f_c = data['text_features_c'].cuda(non_blocking=True)
+            text_f = data['seq_cond'].cuda(non_blocking=True)
+            text_f_c = data['glob_cond'].cuda(non_blocking=True)
             a_mean = data['a_mean'].cuda(non_blocking=True)
 
             x0 = torch.empty_like(a_mean).normal_(generator=self.rng)
@@ -431,11 +467,29 @@ class RunnerFlowMatching:
                                                    audio[i],
                                                    it=None,
                                                    sample_rate=self.sample_rate)  
-
+        
+        # Clear cache after inference to free memory
+        torch.cuda.empty_cache()
         return Path(audio_dir)
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def eval(self, audio_dir: Path, it: int, data_cfg: DictConfig) -> dict[str, float]:
+        # Offload models to CPU to free GPU memory for evaluation models
+        # ALL ranks must offload to avoid device mismatch
+        cuda_device = f'cuda:{local_rank}'
+        
+        if local_rank == 0:
+            self.log.info('Offloading training model to CPU for evaluation...')
+        
+        # Move models to CPU
+        self.network.module.to('cpu')
+        self.features.to('cpu')
+        torch.cuda.empty_cache()
+        distributed.barrier()
+        
+        if local_rank == 0:
+            self.log.info(f'GPU memory freed for evaluation')
+        
         with torch.amp.autocast('cuda', enabled=False):
             if local_rank == 0:
                 extract(audio_path=audio_dir,
@@ -444,8 +498,25 @@ class RunnerFlowMatching:
                         batch_size=16,
                         num_workers=4,
                         skip_video_related=True,
-                        audio_length=10) 
-                output_metrics = evaluate(gt_audio_cache=Path(data_cfg.gt_cache),
+                        audio_length=10)
+                
+                # Check if ground truth cache exists (skip eval for dummy data)
+                gt_cache_path = Path(data_cfg.gt_cache)
+                if not gt_cache_path.exists() or not (gt_cache_path / 'pann_features.pth').exists():
+                    self.log.info(f'Ground truth cache not found at {gt_cache_path}, skipping evaluation metrics')
+                    distributed.barrier()
+                    # Still need to restore models even if skipping eval
+                    if local_rank == 0:
+                        self.log.info('Restoring training model to GPU...')
+                    self.network.module.to(cuda_device)
+                    self.features.to(cuda_device)
+                    torch.cuda.empty_cache()
+                    distributed.barrier()
+                    if local_rank == 0:
+                        self.log.info('Training model restored to GPU')
+                    return None
+                
+                output_metrics = evaluate(gt_audio_cache=gt_cache_path,
                                           skip_video_related=True, 
                                           pred_audio_cache=audio_dir / 'cache')
                 for k, v in output_metrics.items():
@@ -458,7 +529,22 @@ class RunnerFlowMatching:
                     
             else:
                 output_metrics = None
-
+        
+        # Restore models to GPU after evaluation
+        # ALL ranks must restore to avoid device mismatch
+        distributed.barrier()
+        if local_rank == 0:
+            self.log.info('Restoring training model to GPU...')
+        
+        # Use explicit device ID for restoration
+        self.network.module.to(cuda_device)
+        self.features.to(cuda_device)
+        torch.cuda.empty_cache()
+        distributed.barrier()
+        
+        if local_rank == 0:
+            self.log.info(f'Training model restored to {cuda_device}')
+        
         return output_metrics
 
     def save_weights(self, it, save_copy=False):
@@ -484,12 +570,39 @@ class RunnerFlowMatching:
         if local_rank != 0:
             return
 
+        # Build metadata for checkpoint
+        metadata = {
+            'model_name': self.cfg.model.name,
+            'encoder_name': self.cfg.encoder.name,
+            'encoder_config': {
+                'seq_model': getattr(self.cfg.encoder, 'seq_model', None),
+                'seq_checkpoint': getattr(self.cfg.encoder, 'seq_checkpoint', None),
+                'glob_model': getattr(self.cfg.encoder, 'glob_model', None),
+                'glob_checkpoint': getattr(self.cfg.encoder, 'glob_checkpoint', None),
+                'seq_cond_dim': getattr(self.cfg.data_dim, 'seq_cond_dim', None),
+                'seq_cond_seq_len': getattr(self.cfg.data_dim, 'seq_cond_seq_len', None),
+                'glob_cond_dim': getattr(self.cfg.data_dim, 'glob_cond_dim', None),
+            },
+            'data_dim': {
+                'latent_dim': self.cfg.model.latent_dim,
+                'latent_seq_len': self.cfg.data_dim.latent_seq_len,
+            },
+            'latent_stats': {
+                'mean_path': getattr(self.cfg.data, 'latent_mean', None),
+                'std_path': getattr(self.cfg.data, 'latent_std', None),
+            },
+            'audio_encoder': self.cfg.get('audio_encoder_mode', '16k'),
+            'sample_rate': self.sample_rate,
+            'duration': self.duration_sec,
+        }
+
         checkpoint = {
             'it': it,
             'weights': self.network.module.state_dict(),
             'optimizer': self.optimizer.state_dict(),
             'scheduler': self.scheduler.state_dict(),
             'ema': self.ema.state_dict() if self.ema is not None else None,
+            'metadata': metadata,  # Add metadata
         }
 
         os.makedirs(self.run_path, exist_ok=True)
@@ -536,6 +649,32 @@ class RunnerFlowMatching:
         weights = checkpoint['weights']
         optimizer = checkpoint['optimizer']
         scheduler = checkpoint['scheduler']
+        
+        # Display metadata if available
+        if 'metadata' in checkpoint:
+            metadata = checkpoint['metadata']
+            self.log.info("=" * 70)
+            self.log.info("CHECKPOINT METADATA:")
+            self.log.info(f"  Model: {metadata.get('model_name', 'N/A')}")
+            self.log.info(f"  Encoder: {metadata.get('encoder_name', 'N/A')}")
+            if 'encoder_config' in metadata:
+                enc_cfg = metadata['encoder_config']
+                self.log.info(f"  Seq Model: {enc_cfg.get('seq_model', 'N/A')}")
+                self.log.info(f"  Seq Checkpoint: {enc_cfg.get('seq_checkpoint', 'N/A')}")
+                self.log.info(f"  Glob Model: {enc_cfg.get('glob_model', 'N/A')}")
+                self.log.info(f"  Glob Checkpoint: {enc_cfg.get('glob_checkpoint', 'N/A')}")
+                self.log.info(f"  Seq Cond Dim: {enc_cfg.get('seq_cond_dim', 'N/A')}")
+                self.log.info(f"  Glob Cond Dim: {enc_cfg.get('glob_cond_dim', 'N/A')}")
+            if 'latent_stats' in metadata:
+                stats = metadata['latent_stats']
+                self.log.info(f"  Latent Mean Path: {stats.get('mean_path', 'N/A')}")
+                self.log.info(f"  Latent Std Path: {stats.get('std_path', 'N/A')}")
+            self.log.info(f"  Audio Encoder: {metadata.get('audio_encoder', 'N/A')}")
+            self.log.info(f"  Sample Rate: {metadata.get('sample_rate', 'N/A')} Hz")
+            self.log.info("=" * 70)
+        else:
+            self.log.info("Note: This checkpoint does not contain metadata (old format)")
+        
         if self.ema is not None:
             self.ema.load_state_dict(checkpoint['ema'])
             self.log.info(f'EMA states loaded from step {self.ema.step}')
@@ -567,8 +706,15 @@ class RunnerFlowMatching:
     def enter_train(self):
         self.integrator = self.train_integrator
         self.network.train()
+        torch.cuda.empty_cache()
+        # Verify device state
+        if local_rank == 0:
+            device = next(self.network.module.parameters()).device
+            self.log.debug(f'Entering training mode - model device: {device}')
         return self
 
     def enter_val(self):
         self.network.eval()
+        self.integrator = self.val_integrator
+        torch.cuda.empty_cache()
         return self

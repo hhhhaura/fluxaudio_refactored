@@ -1,10 +1,11 @@
 import logging
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Dict, Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import yaml
 
 import sys
 from pathlib import Path
@@ -30,25 +31,25 @@ class FluxAudio(nn.Module):
     def __init__(self,
                  *,
                  latent_dim: int,
-                 text_dim: int,
-                 text_c_dim: int, 
+                 seq_cond_dim: int,
+                 glob_cond_dim: int, 
                  hidden_dim: int,
                  depth: int,
                  fused_depth: int,
                  num_heads: int,
                  mlp_ratio: float = 4.0,
                  latent_seq_len: int,
-                 text_seq_len: int = 77,
+                 seq_cond_seq_len: int = 77,
                  latent_mean: Optional[torch.Tensor] = None,
                  latent_std: Optional[torch.Tensor] = None,
-                 empty_string_feat: Optional[torch.Tensor] = None,
-                 empty_string_feat_c: Optional[torch.Tensor] = None,
+                 empty_seq_cond: Optional[torch.Tensor] = None,
+                 empty_glob_cond: Optional[torch.Tensor] = None,
                  use_rope: bool = False) -> None:
         super().__init__()
 
         self.latent_dim = latent_dim
         self._latent_seq_len = latent_seq_len
-        self._text_seq_len = text_seq_len
+        self._seq_cond_seq_len = seq_cond_seq_len
         self.hidden_dim = hidden_dim
         self.num_heads = num_heads
         self.use_rope = use_rope
@@ -60,13 +61,13 @@ class FluxAudio(nn.Module):
             ConvMLP(hidden_dim, hidden_dim * 4, kernel_size=7, padding=3),
         )
 
-        self.text_input_proj = nn.Sequential(
-            nn.Linear(text_dim, hidden_dim),
+        self.seq_cond_input_proj = nn.Sequential(
+            nn.Linear(seq_cond_dim, hidden_dim),
             MLP(hidden_dim, hidden_dim * 4),
         )
 
-        self.text_cond_proj = nn.Sequential(
-            nn.Linear(text_c_dim, hidden_dim),
+        self.glob_cond_proj = nn.Sequential(
+            nn.Linear(glob_cond_dim, hidden_dim),
             MLP(hidden_dim, hidden_dim*4)
         )
 
@@ -96,19 +97,19 @@ class FluxAudio(nn.Module):
             assert latent_std is not None
             assert latent_mean.numel() == latent_dim, f'{latent_mean.numel()=} != {latent_dim=}'
 
-        if empty_string_feat is None:
-            empty_string_feat = torch.zeros((text_seq_len, text_dim))
-        if empty_string_feat_c is None: 
-            empty_string_feat_c = torch.zeros((text_c_dim))
+        if empty_seq_cond is None:
+            empty_seq_cond = torch.zeros((seq_cond_seq_len, seq_cond_dim))
+        if empty_glob_cond is None: 
+            empty_glob_cond = torch.zeros((glob_cond_dim))
 
-        assert empty_string_feat.shape[-1] == text_dim, f'{empty_string_feat.shape[-1]} == {text_dim}'
-        assert empty_string_feat_c.shape[-1] == text_c_dim, f'{empty_string_feat_c.shape[-1]} == {text_c_dim}'
+        assert empty_seq_cond.shape[-1] == seq_cond_dim, f'{empty_seq_cond.shape[-1]} == {seq_cond_dim}'
+        assert empty_glob_cond.shape[-1] == glob_cond_dim, f'{empty_glob_cond.shape[-1]} == {glob_cond_dim}'
 
         self.latent_mean = nn.Parameter(latent_mean.view(1, 1, -1), requires_grad=False)
         self.latent_std = nn.Parameter(latent_std.view(1, 1, -1), requires_grad=False)
 
-        self.empty_string_feat = nn.Parameter(empty_string_feat, requires_grad=False) 
-        self.empty_string_feat_c = nn.Parameter(empty_string_feat_c, requires_grad=False)
+        self.empty_seq_cond = nn.Parameter(empty_seq_cond, requires_grad=False) 
+        self.empty_glob_cond = nn.Parameter(empty_glob_cond, requires_grad=False)
 
 
         self.initialize_weights()
@@ -118,7 +119,7 @@ class FluxAudio(nn.Module):
         else: 
             log.info("Network: RoPE embedding disabled")
             self.latent_rot = None
-            self.text_rot = None  
+            self.seq_cond_rot = None  
 
     def initialize_rotations(self):
         base_freq = 1.0
@@ -127,14 +128,14 @@ class FluxAudio(nn.Module):
                                             10000,
                                             freq_scaling=base_freq,
                                             device=self.device)
-        text_rot = compute_rope_rotations(self._text_seq_len,
+        seq_cond_rot = compute_rope_rotations(self._seq_cond_seq_len,
                                           self.hidden_dim // self.num_heads,
                                           10000,
                                           freq_scaling=base_freq, 
                                           device=self.device)
 
         self.latent_rot = nn.Buffer(latent_rot, persistent=False)
-        self.text_rot = nn.Buffer(text_rot, persistent=False)
+        self.seq_cond_rot = nn.Buffer(seq_cond_rot, persistent=False)
 
     def update_seq_lengths(self, latent_seq_len: int) -> None: 
         self._latent_seq_len = latent_seq_len
@@ -174,16 +175,16 @@ class FluxAudio(nn.Module):
     def unnormalize(self, x: torch.Tensor) -> torch.Tensor:
         return x.mul_(self.latent_std).add_(self.latent_mean)
 
-    def preprocess_conditions(self, text_f: torch.Tensor, text_f_c: torch.Tensor) -> PreprocessedConditions:  
-        assert text_f.shape[1] == self._text_seq_len, f'{text_f.shape=} {self._text_seq_len=}'
+    def preprocess_conditions(self, seq_cond: torch.Tensor, glob_cond: torch.Tensor) -> PreprocessedConditions:  
+        assert seq_cond.shape[1] == self._seq_cond_seq_len, f'{seq_cond.shape=} {self._seq_cond_seq_len=}'
 
-        bs = text_f.shape[0]
+        bs = seq_cond.shape[0]
 
-        text_f_c = self.text_cond_proj(text_f_c)
-        text_f = self.text_input_proj(text_f)
+        glob_cond = self.glob_cond_proj(glob_cond)
+        seq_cond = self.seq_cond_input_proj(seq_cond)
 
-        return PreprocessedConditions(text_f=text_f,
-                                        text_f_c=text_f_c)
+        return PreprocessedConditions(text_f=seq_cond,
+                                        text_f_c=glob_cond)
 
     def predict_flow(self, latent: torch.Tensor, t: torch.Tensor,
                      conditions: PreprocessedConditions) -> torch.Tensor:
@@ -199,7 +200,7 @@ class FluxAudio(nn.Module):
         extended_c = global_c
 
         for block in self.joint_blocks:
-            latent, text_f = block(latent, text_f, global_c, extended_c, self.latent_rot, self.text_rot)
+            latent, text_f = block(latent, text_f, global_c, extended_c, self.latent_rot, self.seq_cond_rot)
 
         for block in self.fused_blocks:
             latent = block(latent, extended_c, self.latent_rot)
@@ -213,8 +214,8 @@ class FluxAudio(nn.Module):
         return flow
 
     def get_empty_string_sequence(self, bs: int) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.empty_string_feat.unsqueeze(0).expand(bs, -1, -1), \
-            self.empty_string_feat_c.unsqueeze(0).expand(bs, -1)
+        return self.empty_seq_cond.unsqueeze(0).expand(bs, -1, -1), \
+            self.empty_glob_cond.unsqueeze(0).expand(bs, -1)
 
     def get_empty_conditions(
             self,
@@ -222,12 +223,12 @@ class FluxAudio(nn.Module):
             *,
             negative_text_features: Optional[torch.Tensor] = None) -> PreprocessedConditions:
         if negative_text_features is not None:  
-            empty_string_feat, empty_string_feat_c = negative_text_features  
+            empty_seq_cond, empty_glob_cond = negative_text_features  
         else:
-            empty_string_feat, empty_string_feat_c = self.get_empty_string_sequence(1)
+            empty_seq_cond, empty_glob_cond = self.get_empty_string_sequence(1)
 
-        conditions = self.preprocess_conditions(empty_string_feat,
-                                                empty_string_feat_c)
+        conditions = self.preprocess_conditions(empty_seq_cond,
+                                                empty_glob_cond)
         
         if negative_text_features is None:
             conditions.text_f = conditions.text_f.expand(bs, -1, -1)
@@ -247,6 +248,7 @@ class FluxAudio(nn.Module):
                     (1 - cfg_strength) * self.predict_flow(latent, t, empty_conditions))
 
     def load_weights(self, src_dict) -> None:
+        # Remove non-persistent buffers that shouldn't be loaded
         if 't_embed.freqs' in src_dict:
             del src_dict['t_embed.freqs']
         if 'latent_rot' in src_dict:
@@ -254,9 +256,30 @@ class FluxAudio(nn.Module):
         if 'text_rot' in src_dict:
             del src_dict['text_rot']
 
-        if 'empty_string_feat_c' not in src_dict.keys():
-            src_dict['empty_string_feat_c'] = src_dict['empty_string_feat'].mean(dim=0)
-        self.load_state_dict(src_dict, strict=True)
+        # Handle legacy checkpoints: convert old naming to new naming
+        if 'empty_string_feat' in src_dict:
+            if 'empty_seq_cond' not in src_dict:
+                src_dict['empty_seq_cond'] = src_dict['empty_string_feat']
+            del src_dict['empty_string_feat']
+        
+        if 'empty_string_feat_c' in src_dict:
+            if 'empty_glob_cond' not in src_dict:
+                src_dict['empty_glob_cond'] = src_dict['empty_string_feat_c']
+            del src_dict['empty_string_feat_c']
+        
+        # Remove empty conditioning features from checkpoint - they should be set during model init
+        if 'empty_seq_cond' in src_dict:
+            del src_dict['empty_seq_cond']
+        if 'empty_glob_cond' in src_dict:
+            del src_dict['empty_glob_cond']
+        
+        # Also remove latent_mean and latent_std - they should be set during model init
+        if 'latent_mean' in src_dict:
+            del src_dict['latent_mean']
+        if 'latent_std' in src_dict:
+            del src_dict['latent_std']
+        
+        self.load_state_dict(src_dict, strict=False)
 
     @property
     def device(self) -> torch.device:
@@ -266,23 +289,41 @@ class FluxAudio(nn.Module):
     def latent_seq_len(self) -> int:
         return self._latent_seq_len
 
+
+def load_model_config(config_path: Optional[str] = None) -> Dict[str, Any]:
+    """Load model configurations from YAML file."""
+    if config_path is None:
+        config_path = Path(__file__).parent.parent.parent / 'config' / 'models' / 'models.yaml'
+    
+    with open(config_path, 'r') as f:
+        return yaml.safe_load(f)
+
+def get_flux_audio(name: str, config_path: Optional[str] = None, **kwargs) -> FluxAudio:
+    """Create FluxAudio model from config.
+    
+    Args:
+        name: Model name (e.g., 'fluxaudio_s')
+        config_path: Optional path to models.yaml config file (if None, uses kwargs only)
+        **kwargs: Override any config parameters
+    
+    Returns:
+        FluxAudio model instance
+    """
+    # If config_path is provided, load from file
+    if config_path is not None:
+        configs = load_model_config(config_path)
         
-def fluxaudio_s(**kwargs) -> FluxAudio: 
-    num_heads = 7
-    return FluxAudio(latent_dim=20,
-                     text_dim=1024,
-                     hidden_dim=64 * num_heads,
-                     depth=12,
-                     fused_depth=8,
-                     num_heads=num_heads,
-                     latent_seq_len=312,
-                     **kwargs)
-
-def get_flux_audio(name: str, **kwargs) -> FluxAudio:
-    if name == 'fluxaudio_s': 
-        return fluxaudio_s(**kwargs)
-
-    raise ValueError(f'Unknown model name: {name}')
+        if name not in configs:
+            raise ValueError(f'Unknown model name: {name}. Available models: {list(configs.keys())}')
+        
+        model_config = configs[name].copy()
+        model_config.update(kwargs)
+    else:
+        # Use kwargs directly (config already merged in train.py)
+        model_config = kwargs
+    
+    log.info(f"Creating model '{name}' with config: {model_config}")
+    return FluxAudio(**model_config)
 
 
 if __name__ == '__main__':

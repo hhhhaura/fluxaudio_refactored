@@ -20,7 +20,7 @@ class ExtractedAudio(Dataset):
         self,
         tsv_path: Union[str, Path],
         *,
-        concat_text_fc: bool, 
+        concat_cond: bool, 
         npz_dir: Union[str, Path],
         data_dim: dict[str, int],
         repa_npz_dir: Optional[Union[str, Path]],   # if passed, repa features (zs) would be returned
@@ -32,39 +32,41 @@ class ExtractedAudio(Dataset):
         self.df_list = pd.read_csv(tsv_path, sep='\t').to_dict('records') # id, caption
         self.ids = [str(d['id']) for d in self.df_list]
         npz_files = glob.glob(f"{npz_dir}/*.npz")
-        self.concat_text_fc = concat_text_fc
+        self.concat_cond = concat_cond
         self.exclude_cls = exclude_cls
         self.repa_version = repa_version
     
-        if self.concat_text_fc: 
-            log.info(f'We will concat the pooled text_features and text_features_c for text condition')
+        if self.concat_cond: 
+            log.info(f'We will concat the pooled seq_cond and glob_cond for conditioning')
 
-        # dimension check
-        sample = np.load(f'{npz_dir}/0.npz')  
+        # dimension check - use first available NPZ file
+        if not npz_files:
+            raise ValueError(f"No NPZ files found in {npz_dir}")
+        sample = np.load(npz_files[0])  
         mean_s = [len(npz_files)] + list(sample['mean'].shape)
         std_s = [len(npz_files)] + list(sample['std'].shape)
-        text_features_s = [len(npz_files)] + list(sample['text_features'].shape)
-        text_features_c_s = [len(npz_files)] + list(sample['text_features_c'].shape)
-        if self.concat_text_fc: 
-            text_features_c_s[-1] = text_features_c_s[-1] + text_features_s[-1]
+        seq_cond_s = [len(npz_files)] + list(sample['seq_cond'].shape)
+        glob_cond_s = [len(npz_files)] + list(sample['glob_cond'].shape)
+        if self.concat_cond: 
+            glob_cond_s[-1] = glob_cond_s[-1] + seq_cond_s[-1]
 
         log.info(f'Loading {len(npz_files)} npz files from {npz_dir}')
         log.info(f'Loaded mean: {mean_s}.')
         log.info(f'Loaded std: {std_s}.')
-        log.info(f'Loaded text features: {text_features_s}.')
-        log.info(f'Loaded text features_c: {text_features_c_s}.') 
+        log.info(f'Loaded seq_cond: {seq_cond_s}.')
+        log.info(f'Loaded glob_cond: {glob_cond_s}.') 
 
-        assert len(npz_files) == len(self.df_list), 'Number mismatch between npz files and tsv items'
+        #assert len(npz_files) == len(self.df_list), 'Number mismatch between npz files and tsv items'
         assert mean_s[1] == self.data_dim['latent_seq_len'], \
             f'{mean_s[1]} != {self.data_dim["latent_seq_len"]}'
         assert std_s[1] == self.data_dim['latent_seq_len'], \
             f'{std_s[1]} != {self.data_dim["latent_seq_len"]}'
-        assert text_features_s[1] == self.data_dim['text_seq_len'], \
-            f'{text_features_s[1]} != {self.data_dim["text_seq_len"]}'
-        assert text_features_s[-1] == self.data_dim['text_dim'], \
-            f'{text_features_s[-1]} != {self.data_dim["text_dim"]}'
-        assert text_features_c_s[-1] == self.data_dim['text_c_dim'], \
-            f'{text_features_c_s[-1]} != {self.data_dim["text_c_dim"]}'
+        assert seq_cond_s[1] == self.data_dim['seq_cond_seq_len'], \
+            f'{seq_cond_s[1]} != {self.data_dim["seq_cond_seq_len"]}'
+        assert seq_cond_s[-1] == self.data_dim['seq_cond_dim'], \
+            f'{seq_cond_s[-1]} != {self.data_dim["seq_cond_dim"]}'
+        assert glob_cond_s[-1] == self.data_dim['glob_cond_dim'], \
+            f'{glob_cond_s[-1]} != {self.data_dim["glob_cond_dim"]}'
     
         self.npz_dir = npz_dir
         if repa_npz_dir != None: 
@@ -95,24 +97,24 @@ class ExtractedAudio(Dataset):
         raise NotImplementedError('Please manually compute latent stats outside. ')
     
     def __getitem__(self, idx):
-        npz_path = f'{self.npz_dir}/{idx}.npz'
+        npz_path = f'{self.npz_dir}/{self.ids[idx]}.npz'
         np_data = np.load(npz_path)
-        text_features = torch.from_numpy(np_data['text_features'])
-        text_features_c = torch.from_numpy(np_data['text_features_c'])
-        if self.concat_text_fc: 
-            text_features_c = torch.cat([text_features.mean(dim=-2),
-                                         text_features_c], dim=-1)   # [b, d+d_c]
+        seq_cond = torch.from_numpy(np_data['seq_cond'])
+        glob_cond = torch.from_numpy(np_data['glob_cond'])
+        if self.concat_cond: 
+            glob_cond = torch.cat([seq_cond.mean(dim=-2),
+                                         glob_cond], dim=-1)   # [b, d+d_c]
 
         out_dict = {
             'id': str(self.df_list[idx]['id']),
             'a_mean': torch.from_numpy(np_data['mean']), 
             'a_std': torch.from_numpy(np_data['std']), 
-            'text_features': text_features, 
-            'text_features_c': text_features_c,
+            'seq_cond': seq_cond, 
+            'glob_cond': glob_cond,
             'caption': self.df_list[idx]['caption'],
         }
         if self.repa_npz_dir != None: 
-            repa_npz_path = f'{self.repa_npz_dir}/{idx}.npz'
+            repa_npz_path = f'{self.repa_npz_dir}/{self.ids[idx]}.npz'
             repa_np_data = np.load(repa_npz_path)
             zs =  torch.from_numpy(repa_np_data['es'])   
 
@@ -155,9 +157,9 @@ if __name__ == '__main__':
     tsv_path = '/hpc_stor03/sjtu_home/xiquan.li/TTA/MMAudio/training/audiocaps/train-memmap-t5-clap.tsv'
 
     data_dim = {'latent_seq_len': 312, 
-                'text_seq_len': 77,
-                'text_dim': 1024, 
-                'text_c_dim': 512}
+                'seq_cond_seq_len': 77,
+                'seq_cond_dim': 1024, 
+                'glob_cond_dim': 512}
 
     dataset = ExtractedAudio(tsv_path=tsv_path,
                                     npz_dir=npz_dir,

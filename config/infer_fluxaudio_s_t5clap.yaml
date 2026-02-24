@@ -1,0 +1,34 @@
+# Complete inference configuration for FluxAudio-S with T5+CLAP encoder
+# Usage: python infer.py --config-path config --config-name infer_fluxaudio_s_t5clap.yaml
+
+# Model configuration
+model:
+  name: fluxaudio_s
+  config_path: ./config/models/models.yaml
+  checkpoint: /home/hhhhaura/dmir_lab/FluxAudio/exps/FluxAudio_4_numgpus1_niter100_000_000_fluxaudio_s_t5clap_songdescriber/ema_ckpts/0.100200.pt
+
+
+# Encoder configuration
+encoder:
+  name: t5_clap
+  config_path: ./config/encoders/encoders.yaml
+
+# Latent statistics (required for proper normalization)
+latent_mean_path: data/song_describer/latent_mean.pt
+latent_std_path: data/song_describer/latent_std.pt
+
+# Generation settings
+generation:
+  prompt: "piano"
+  negative_prompt: ""
+  duration: 9.975
+  cfg_strength: 4.5
+  num_steps: 25
+  seed: 42
+
+# Output settings
+output_dir: ./output
+full_precision: False  # Use bfloat16 by default
+
+# Debug mode
+debug: False

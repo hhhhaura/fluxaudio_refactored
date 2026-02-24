@@ -1,9 +1,11 @@
-from typing import Literal, Optional
+from typing import Literal, Optional, Dict, Any
+from pathlib import Path
 
 import open_clip
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import yaml
 from einops import rearrange
 from open_clip import create_model_from_pretrained
 from torchvision.transforms import Normalize
@@ -14,6 +16,15 @@ from fluxaudio.ext.mel_converter import get_mel_converter
 from fluxaudio.model.utils.distributions import DiagonalGaussianDistribution
 import laion_clap
 import logging
+
+
+def load_encoder_config(config_path: Optional[str] = None) -> Dict[str, Any]:
+    """Load encoder configurations from YAML file."""
+    if config_path is None:
+        config_path = Path(__file__).parent.parent.parent.parent / 'config' / 'encoders' / 'encoders.yaml'
+    
+    with open(config_path, 'r') as f:
+        return yaml.safe_load(f)
 
 
 def patch_clip(clip_model):
@@ -44,33 +55,69 @@ class FeaturesUtils(nn.Module):
         encoder_name=Literal['clip', 't5', 't5_clap', 't5_clap_cat'], 
         mode=Literal['16k', '44k'],
         need_vae_encoder: bool = True,
+        encoder_config_path: Optional[str] = None,
+        encoder_config: Optional[dict] = None,  # NEW: Accept merged config directly
     ):
         super().__init__()
         
+        # Use provided encoder_config if available, otherwise load from file
+        if encoder_config is not None:
+            # Config already merged, use it directly
+            self.encoder_configs = {'cond_encoder_sets': {encoder_name: dict(encoder_config)}}
+        else:
+            # Fallback to loading from file (for backward compatibility)
+            self.encoder_configs = load_encoder_config(encoder_config_path)
+        
         if enable_conditions:
             self.encoder_name = encoder_name
+            
+            # Support both old 'encoders' and new 'cond_encoder_sets' keys for backward compatibility
+            encoder_dict_key = 'cond_encoder_sets' if 'cond_encoder_sets' in self.encoder_configs else 'encoders'
+            
+            if encoder_name not in self.encoder_configs[encoder_dict_key]:
+                available = list(self.encoder_configs[encoder_dict_key].keys())
+                raise ValueError(f"Encoder {encoder_name} is not allowed, select from {available}")
+            
+            encoder_cfg = self.encoder_configs[encoder_dict_key][encoder_name].copy()
+            
+            # Backward compatibility: map old names to new unified names
+            if 'pretrained_model' in encoder_cfg and 'seq_model' not in encoder_cfg:
+                encoder_cfg['seq_model'] = encoder_cfg['pretrained_model']
+            if 'clap_model' in encoder_cfg and 'glob_model' not in encoder_cfg:
+                encoder_cfg['glob_model'] = encoder_cfg['clap_model']
+            if 'clap_checkpoint' in encoder_cfg and 'glob_checkpoint' not in encoder_cfg:
+                encoder_cfg['glob_checkpoint'] = encoder_cfg['clap_checkpoint']
+            if 'clap_enable_fusion' in encoder_cfg and 'glob_enable_fusion' not in encoder_cfg:
+                encoder_cfg['glob_enable_fusion'] = encoder_cfg['clap_enable_fusion']
+            
             if encoder_name == 'clip': 
-                self.text_encoder = create_model_from_pretrained('hf-hub:apple/DFN5B-CLIP-ViT-H-14-384',
+                logging.info(f"FeatureUtils: Loading CLIP from {encoder_cfg['seq_model']}")
+                self.text_encoder = create_model_from_pretrained(encoder_cfg['seq_model'],
                                                             return_transform=False)
                 self.clip_preprocess = Normalize(mean=[0.48145466, 0.4578275, 0.40821073],
                                                 std=[0.26862954, 0.26130258, 0.27577711])
                 self.text_encoder = patch_clip(self.text_encoder)
-
-                self.tokenizer = open_clip.get_tokenizer('ViT-H-14-378-quickgelu')  # same as 'ViT-H-14'
+                self.tokenizer = open_clip.get_tokenizer(encoder_cfg['tokenizer'])
+                
             elif encoder_name == 't5': 
-                logging.info('FeatureUtils: Loading google/flan-t5-large ... ')   # root logger 
-                self.tokenizer = AutoTokenizer.from_pretrained('google/flan-t5-large')
-                self.text_encoder = T5EncoderModel.from_pretrained('google/flan-t5-large').eval()
+                logging.info(f"FeatureUtils: Loading T5 from {encoder_cfg['seq_model']}")
+                self.tokenizer = AutoTokenizer.from_pretrained(encoder_cfg['seq_model'])
+                self.text_encoder = T5EncoderModel.from_pretrained(encoder_cfg['seq_model']).eval()
 
             elif encoder_name == 't5_clap' or encoder_name == 't5_clap_cat':
-                self.tokenizer = AutoTokenizer.from_pretrained('google/flan-t5-large')
-                self.text_encoder = T5EncoderModel.from_pretrained('google/flan-t5-large').eval()
-                self.laion_clap_model = laion_clap.CLAP_Module(enable_fusion=False, amodel='HTSAT-base').eval()
-                self._clap_ckpt_path = "./weights/music_speech_audioset_epoch_15_esc_89.98.pt"  
+                logging.info(f"FeatureUtils: Loading T5 from {encoder_cfg['seq_model']}")
+                self.tokenizer = AutoTokenizer.from_pretrained(encoder_cfg['seq_model'])
+                self.text_encoder = T5EncoderModel.from_pretrained(encoder_cfg['seq_model']).eval()
+                
+                logging.info(f"FeatureUtils: Loading CLAP model {encoder_cfg['glob_model']}")
+                self.laion_clap_model = laion_clap.CLAP_Module(
+                    enable_fusion=encoder_cfg['glob_enable_fusion'], 
+                    amodel=encoder_cfg['glob_model']
+                ).eval()
+                
+                self._clap_ckpt_path = encoder_cfg['glob_checkpoint']
+                logging.info(f"FeatureUtils: Loading CLAP checkpoint from {self._clap_ckpt_path}")
                 self.laion_clap_model.load_ckpt(self._clap_ckpt_path, verbose=False)
-
-            else: 
-                raise ValueError(f"Encoder {encoder_name} is not allowed, select from ['clip', 't5']")
 
         else:
             self.text_encoder = None
@@ -164,14 +211,8 @@ class FeaturesUtils(nn.Module):
 
 
 if __name__ == '__main__': 
-    # features = FeaturesUtilsAT(
-    #     tod_vae_ckpt='./ext_weights/v1-16.pth',
-    #     bigvgan_vocoder_ckpt='./ext_weights/best_netG.pt',
-    #     mode='16k',
-    #     encoder_name='t5'
-    # )
-    # print(features)
-
-    clap_ckpt = "./weights/music_speech_audioset_epoch_15_esc_89.98.pt"
-    weights = torch.load(clap_ckpt, weights_only=False)
-    print(weights.keys())
+    encoder_configs = load_encoder_config()
+    print("Available encoders:", list(encoder_configs['encoders'].keys()))
+    print("\nEncoder configurations:")
+    for name, cfg in encoder_configs['encoders'].items():
+        print(f"  {name}: {cfg}")

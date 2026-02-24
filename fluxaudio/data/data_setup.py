@@ -1,8 +1,11 @@
 import logging
 import random
+from pathlib import Path
+from typing import List
 
 import numpy as np
 import torch
+import yaml
 from omegaconf import DictConfig
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.dataloader import default_collate
@@ -23,59 +26,160 @@ def worker_init_fn(worker_id: int):
     log.debug(f'Worker {worker_id} re-seeded with seed {worker_seed} in rank {local_rank}')
 
 
-def load_audio_data(cfg: DictConfig, data_cfg: DictConfig) -> Dataset: 
-    dataset = ExtractedAudio(tsv_path=data_cfg.tsv, 
-                            concat_text_fc=cfg.concat_text_fc,   # FIX here we determine usage of concat based on global config
-                            data_dim=cfg.data_dim, 
-                            npz_dir=data_cfg.npz_dir, 
-                            repa_npz_dir=data_cfg.repa_npz_dir,
-                            exclude_cls=cfg.get('exclude_cls', False), 
-                            repa_version=cfg.get('repa_version', 1))
+def load_dataset_config(dataset_path: str) -> dict:
+    """Load a single dataset configuration from YAML file.
+    
+    Args:
+        dataset_path: Path to dataset config file (e.g., 'config/data/datasets/audiocaps_t5clap.yaml')
+    
+    Returns:
+        Dataset configuration dictionary
+    """
+    with open(dataset_path, 'r') as f:
+        return yaml.safe_load(f)
+
+
+def expand_dataset_config(dataset_cfg: dict) -> dict:
+    """Expand dataset config with templates into split-specific configs.
+    
+    Args:
+        dataset_cfg: Dataset configuration with templates
+    
+    Returns:
+        Dictionary mapping split names to their configurations
+    """
+    expanded = {}
+    
+    # Check if using templates or explicit splits
+    if 'tsv_template' in dataset_cfg and 'npz_dir_template' in dataset_cfg:
+        # Template-based: expand for each split
+        for split_name, split_cfg in dataset_cfg.get('splits', {}).items():
+            expanded[split_name] = {
+                'tsv': dataset_cfg['tsv_template'].replace('{split}', split_name),
+                'npz_dir': dataset_cfg['npz_dir_template'].replace('{split}', split_name),
+                'tag': split_cfg.get('tag', split_name),
+                'eval_gt_cache': split_cfg.get('eval_gt_cache'),
+                'eval_output_subdir': split_cfg.get('eval_output_subdir'),
+                'repa_npz_dir': split_cfg.get('repa_npz_dir'),
+            }
+    elif 'subsets' in dataset_cfg:
+        # Subset-based (e.g., WavCaps): each subset is a separate config
+        for subset_name, subset_cfg in dataset_cfg['subsets'].items():
+            expanded[subset_name] = {
+                'tsv': subset_cfg['tsv'],
+                'npz_dir': subset_cfg['npz_dir'],
+                'tag': subset_cfg.get('tag', subset_name),
+                'eval_gt_cache': subset_cfg.get('eval_gt_cache'),
+                'eval_output_subdir': subset_cfg.get('eval_output_subdir'),
+                'repa_npz_dir': subset_cfg.get('repa_npz_dir'),
+            }
+    
+    return expanded
+
+
+def load_audio_data(cfg: DictConfig, split_cfg: dict) -> Dataset:
+    """Load audio dataset from split configuration.
+    
+    Args:
+        cfg: Global config
+        split_cfg: Split-specific configuration from expanded dataset config
+    
+    Returns:
+        ExtractedAudio dataset
+    """
+    dataset = ExtractedAudio(
+        tsv_path=split_cfg['tsv'],
+        concat_cond=cfg.concat_cond,
+        data_dim=cfg.data_dim,
+        npz_dir=split_cfg['npz_dir'],
+        repa_npz_dir=split_cfg['repa_npz_dir'],
+        exclude_cls=cfg.get('exclude_cls', False),
+        repa_version=cfg.get('repa_version', 1)
+    )
     return dataset
 
 
 def setup_training_datasets(cfg: DictConfig) -> tuple[Dataset, DistributedSampler, DataLoader]:
-
-    if cfg.mini_train: 
-        audiocaps_mini = load_audio_data(cfg, cfg.data.AudioCaps_val_npz)  # use val set as the miniset
-        dataset = MultiModalDataset([],
-                                    [audiocaps_mini])
-            
-    else: 
-
-        audiocaps_npz = load_audio_data(cfg, cfg.data.AudioCaps_npz) 
-        # !TODO: think of a better way to handle different datasets
+    """Setup training datasets from dataset config paths.
+    
+    Loads datasets specified in cfg.data.training_datasets.
+    """
+    training_datasets = cfg.data.get('training_datasets', [])
+    oversample_rates = cfg.data.get('oversample_rates', {})
+    
+    if not training_datasets:
+        raise ValueError("No training_datasets specified in config.data")
+    
+    log.info(f"Loading training datasets: {training_datasets}")
+    log.info(f"Oversample rates: {oversample_rates}")
+    
+    audio_datasets = []
+    
+    for dataset_info in training_datasets:
+        # dataset_info format: {path: '...', split: 'train'}
+        dataset_path = dataset_info['path']
+        split_name = dataset_info.get('split', 'train')
         
-        # freesound1_npz = load_audio_data_npz(cfg, cfg.data.FreeSound1_npz)
-        # freesound2_npz = load_audio_data_npz(cfg, cfg.data.FreeSound2_npz)
-        # freesound3_npz = load_audio_data_npz(cfg, cfg.data.FreeSound3_npz)
-
-        # audioset_sl_npz = load_audio_data_npz(cfg, cfg.data.AudioSetSL_npz)
-        # bbcsound_npz = load_audio_data_npz(cfg, cfg.data.BBCSound_npz)
-        # clotho_npz = load_audio_data_npz(cfg, cfg.data.Clotho_npz)
-
-        dataset = MultiModalDataset([], [audiocaps_npz]) 
-        # dataset = MultiModalDataset([], [audiocaps_npz]*cfg.ac_oversample_rate + [audioset_sl_npz, bbcsound_npz, clotho_npz,  
-        #                                                                         freesound1_npz, freesound2_npz, freesound3_npz])
+        # Load and expand dataset config
+        dataset_cfg = load_dataset_config(dataset_path)
+        expanded_splits = expand_dataset_config(dataset_cfg)
         
+        if split_name not in expanded_splits:
+            log.warning(f"Split {split_name} not found in {dataset_path}, skipping")
+            continue
         
-    batch_size = cfg.batch_size  # per-gpu batch size
+        split_cfg = expanded_splits[split_name]
+        dataset = load_audio_data(cfg, split_cfg)
+        
+        # Apply oversampling
+        dataset_name = dataset_cfg['name']
+        oversample_rate = oversample_rates.get(dataset_name, 1)
+        audio_datasets.extend([dataset] * oversample_rate)
+        
+        log.info(f"Loaded {dataset_name}/{split_name} with oversample rate {oversample_rate}")
+    
+    if not audio_datasets:
+        raise ValueError("No training datasets loaded successfully")
+    
+    dataset = MultiModalDataset([], audio_datasets)
+    log.info(f"Total training datasets loaded: {len(audio_datasets)}")
+    
+    batch_size = cfg.batch_size
     num_workers = cfg.num_workers
     pin_memory = cfg.pin_memory
     sampler, loader = construct_loader(dataset,
                                        batch_size,
                                        num_workers,
                                        shuffle=True,
-                                       drop_last=True,
+                                       drop_last=False,
                                        pin_memory=pin_memory)
 
     return dataset, sampler, loader
 
 
-def setup_test_datasets(cfg):  # used in sample
-    dataset = load_audio_data(cfg, cfg.data.AudioCaps_test_npz)  # ALL with NPZ format
+def setup_test_datasets(cfg):
+    """Setup test dataset from config."""
+    test_dataset_info = cfg.data.get('test_dataset')
+    
+    if not test_dataset_info:
+        raise ValueError("No test_dataset specified in config.data")
+    
+    dataset_path = test_dataset_info['path']
+    split_name = test_dataset_info.get('split', 'test')
+    
+    log.info(f"Loading test dataset: {dataset_path}/{split_name}")
+    
+    # Load and expand dataset config
+    dataset_cfg = load_dataset_config(dataset_path)
+    expanded_splits = expand_dataset_config(dataset_cfg)
+    
+    if split_name not in expanded_splits:
+        raise ValueError(f"Split {split_name} not found in {dataset_path}")
+    
+    split_cfg = expanded_splits[split_name]
+    dataset = load_audio_data(cfg, split_cfg)
 
-    batch_size = cfg.eval_batch_size  # FIX: from train config
+    batch_size = cfg.eval_batch_size
     num_workers = cfg.num_workers
     pin_memory = cfg.pin_memory
     sampler, loader = construct_loader(dataset,
@@ -89,7 +193,26 @@ def setup_test_datasets(cfg):  # used in sample
 
 
 def setup_val_datasets(cfg: DictConfig) -> tuple[Dataset, DataLoader, DataLoader]:
-    dataset = load_audio_data(cfg, cfg.data.AudioCaps_val_npz)
+    """Setup validation dataset from config."""
+    val_dataset_info = cfg.data.get('validation_dataset')
+    
+    if not val_dataset_info:
+        raise ValueError("No validation_dataset specified in config.data")
+    
+    dataset_path = val_dataset_info['path']
+    split_name = val_dataset_info.get('split', 'val')
+    
+    log.info(f"Loading validation dataset: {dataset_path}/{split_name}")
+    
+    # Load and expand dataset config
+    dataset_cfg = load_dataset_config(dataset_path)
+    expanded_splits = expand_dataset_config(dataset_cfg)
+    
+    if split_name not in expanded_splits:
+        raise ValueError(f"Split {split_name} not found in {dataset_path}")
+    
+    split_cfg = expanded_splits[split_name]
+    dataset = load_audio_data(cfg, split_cfg)
 
     val_batch_size = cfg.batch_size
     val_eval_batch_size = cfg.eval_batch_size

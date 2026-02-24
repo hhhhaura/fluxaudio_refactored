@@ -7,16 +7,32 @@ from fluxaudio.model.networks import get_flux_audio
 
 
 def synthesize_ema(cfg: DictConfig, sigma: float, step: Optional[int]):
-    if not cfg.use_repa: 
-        # !NOTE here we need to re-define model so be careful of passed arguments (need to be coherent with before)
-        vae = get_mean_audio(cfg.model, text_c_dim=cfg.data_dim.text_c_dim)  
+    # Build model kwargs from merged config
+    model_kwargs = {}
+    
+    # Add model architecture parameters from cfg.model
+    for key in ['latent_dim', 'hidden_dim', 'depth', 'fused_depth', 
+                'num_heads', 'mlp_ratio', 'latent_seq_len', 'use_rope']:
+        if hasattr(cfg.model, key):
+            model_kwargs[key] = getattr(cfg.model, key)
+    
+    # Add conditioning dimensions from cfg.data_dim (merged from encoder config in train.py)
+    for key in ['seq_cond_dim', 'seq_cond_seq_len', 'glob_cond_dim']:
+        if hasattr(cfg.data_dim, key):
+            model_kwargs[key] = getattr(cfg.data_dim, key)
+    
+    if not cfg.get('use_repa', False): 
+        # Use merged config instead of loading from file
+        vae = get_flux_audio(cfg.model.name, config_path=None, **model_kwargs)  
     else: 
-        vae = get_mean_audio(cfg.model, text_c_dim=cfg.data_dim.text_c_dim, 
-                             repa_layer=cfg.repa_layer,   # repa config
-                             z_dim=cfg.z_dim,
-                             z_len=cfg.z_len, 
-                             ufo_objective=cfg.ufo_objective,
-                             proj_version=cfg.repa_version)
+        model_kwargs.update({
+            'repa_layer': cfg.repa_layer,
+            'z_dim': cfg.z_dim,
+            'z_len': cfg.z_len,
+            'ufo_objective': cfg.ufo_objective,
+            'proj_version': cfg.repa_version
+        })
+        vae = get_flux_audio(cfg.model.name, config_path=None, **model_kwargs)
     emas = PostHocEMA(vae,
                       sigma_rels=cfg.ema.sigma_rels,
                       update_every=cfg.ema.update_every,

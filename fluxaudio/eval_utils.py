@@ -76,9 +76,9 @@ def generate_fm(
 
     if negative_text is not None:
         assert len(negative_text) == bs
-        negative_text_features = feature_utils.encode_text(negative_text)
+        negative_text_features = feature_utils.encode_text(negative_text)  # Returns (seq_cond, glob_cond)
     else:
-        negative_text_features = net.get_empty_string_sequence(bs)
+        negative_text_features = net.get_empty_string_sequence(bs)  # Returns (seq_cond, glob_cond)
 
     x0 = torch.randn(bs,
                      net.latent_seq_len,

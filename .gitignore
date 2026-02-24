@@ -9,7 +9,6 @@ workspace
 workspace/
 exps/
 av-benchmark/
-wandb/
 .checkpoints/
 .vscode/
 training/example_output/
@@ -18,6 +17,8 @@ docs/
 
 data/*
 !data/.gitkeep
+!data/scripts/
+data/media/
 
 weights/*
 !weights/.gitkeep
