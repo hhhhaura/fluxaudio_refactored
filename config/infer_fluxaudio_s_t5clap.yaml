@@ -20,7 +20,7 @@ latent_std_path: /home/hhhhaura/dmir_lab/ICME26-ATTM/v1/data/jamendo_v1/latent_s
 
 # Generation settings
 generation:
-  prompt: "A soothing instrumental acoustic guitar piece perfect for unwinding, with a chillout vibe."
+  prompt: "An experimental electronic piece featuring heavily processed synthesizers, distorted textures, and abstract percussive elements, built into a free-form, non-linear soundscape. Production emphasizes wide, immersive stereo movement and spatial depth, creating an eerie, abstract, and contemplative atmosphere marked by unpredictable shifts between quiet drones and chaotic bursts of glitchy rhythms."
   negative_prompt: ""
   duration: 9.975  # Duration of the generated audio in seconds
   cfg_strength: 4.5

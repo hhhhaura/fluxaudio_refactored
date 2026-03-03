@@ -9,14 +9,14 @@ seed: 42
 model:
   name: fluxaudio_s
   config_path: ./config/models/models.yaml
-  checkpoint: /home/hhhhaura/dmir_lab/FluxAudio/exps/FluxAudio_4_numgpus1_niter100_000_000_fluxaudio_s_t5clap_songdescriber/ema_ckpts/0.100200.pt
-  use_rope: True
+  checkpoint: /home/hhhhaura/dmir_lab/ICME26-ATTM/v1/exps/FluxAudio_64_numgpus1_iter2_fluxaudio_s_t5clap_jamendo_v1/FluxAudio_64_numgpus1_iter2_fluxaudio_s_t5clap_jamendo_v1_ckpt_last.pth
+  use_rope: False
 
 # Encoder configuration
 encoder:
   name: t5_clap
   config_path: ./config/encoders/encoders.yaml
-  max_token_length: 512  # Maximum token length for text encoding (evaluation - allows longer prompts)
+  max_token_length: 77 # Maximum token length for text encoding (evaluation - allows longer prompts)
 
 # Dataset configuration
 dataset:
@@ -24,8 +24,8 @@ dataset:
 
 # Data dimensions (must match encoder configuration)
 # Latent statistics (required for proper normalization)
-latent_mean_path: data/jamendo_v1_t5clap/latent_mean.pt
-latent_std_path: data/jamendo_v1_t5clap/latent_std.pt
+latent_mean_path: /home/hhhhaura/dmir_lab/ICME26-ATTM/v1/data/jamendo_v1/latent_mean.pt
+latent_std_path: /home/hhhhaura/dmir_lab/ICME26-ATTM/v1/data/jamendo_v1/latent_std.pt
 
 # Evaluation parameters
 evaluation:

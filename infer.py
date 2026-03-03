@@ -252,13 +252,26 @@ def main():
     
     # Handle different checkpoint formats
     # 1. Full training checkpoint: {'it': ..., 'weights': {...}, 'optimizer': ..., 'ema': ...}
-    if 'weights' in checkpoint:
-        log.info('Detected full training checkpoint format - extracting weights')
+    # Prefer EMA weights if available (better quality)
+    if 'ema' in checkpoint and checkpoint['ema'] is not None:
+        log.info('Detected full training checkpoint with EMA - extracting EMA weights')
+        ema_state = checkpoint['ema']
+        # PostHocEMA stores model weights with 'ema_model.' prefix in its state dict
+        # Extract all keys that start with 'ema_model.' and strip the prefix
+        ema_model_keys = {k: v for k, v in ema_state.items() if k.startswith('ema_model.')}
+        if ema_model_keys:
+            checkpoint = {k.replace('ema_model.', ''): v for k, v in ema_model_keys.items()}
+            log.info(f'Extracted {len(checkpoint)} EMA model weights')
+        else:
+            log.warning('EMA state found but no ema_model. keys - falling back to regular weights')
+            checkpoint = checkpoint['weights']
+    elif 'weights' in checkpoint:
+        log.info('Detected full training checkpoint format - extracting weights (no EMA available)')
         checkpoint = checkpoint['weights']
     
-    # 2. EMA checkpoints have 'ema_model.' prefix - strip it
+    # 2. Standalone EMA checkpoints may also have 'ema_model.' prefix - strip it
     if any(k.startswith('ema_model.') for k in checkpoint.keys()):
-        log.info('Detected EMA checkpoint format - stripping ema_model. prefix')
+        log.info('Detected standalone EMA checkpoint format - stripping ema_model. prefix')
         checkpoint = {k.replace('ema_model.', ''): v for k, v in checkpoint.items() if k.startswith('ema_model.')}
     
     net.load_weights(checkpoint)
