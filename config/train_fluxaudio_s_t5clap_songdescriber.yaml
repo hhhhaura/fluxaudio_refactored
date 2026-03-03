@@ -1,0 +1,116 @@
+# Training configuration for FluxAudio-S with T5+CLAP encoder using DUMMY DATA
+# Usage: python train.py --config-path config --config-name train_fluxaudio_s_t5clap_dummy.yaml
+
+# Experiment settings
+exp_id: FluxAudio_s_t5clap_songdescriber
+debug: False
+seed: 14159265
+
+# Model architecture
+model:
+  name: fluxaudio_s
+  config_path: ./config/models/models.yaml
+  
+# Text encoder
+encoder:
+  name: t5_clap
+  config_path: ./config/encoders/encoders.yaml
+
+# Data configuration - new modular structure
+data:
+  # Primary dataset for latent statistics
+  primary_dataset_path: ./config/datasets/song_describer_t5clap.yaml
+  
+  # Training datasets (use val split for dummy/testing)
+  training_datasets:
+    - path: ./config/datasets/song_describer_t5clap.yaml
+      split: train  # Use small val set for quick testing
+  
+  # Validation dataset
+  validation_dataset:
+    path: ./config/datasets/song_describer_t5clap.yaml
+    split: val
+  
+  # Test dataset
+  test_dataset:
+    path: ./config/datasets/song_describer_t5clap.yaml
+    split: test
+  
+  # Oversampling rates
+  oversample_rates:
+    song_describer_t5clap: 1
+
+# Conditioning concatenation flag
+concat_cond: false  # Set to true for t5_clap_cat encoder (concatenates seq_cond pooled with glob_cond)
+
+# Training hyperparameters - REDUCED FOR DUMMY DATA TESTING
+batch_size: 8
+eval_batch_size: 1
+num_iterations: 200000000
+val_interval: 1000
+eval_interval: 5000
+save_eval_interval: 5000
+
+# Logging and checkpointing intervals (reduced for dummy)
+log_text_interval: 100
+log_extra_interval: 200
+save_weights_interval: 500
+save_checkpoint_interval: 2500
+save_copy_iterations: [50, 100]
+
+# Optimizer
+learning_rate: 1e-4
+weight_decay: 0.0
+clip_grad_norm: 1.0  # Gradient clipping threshold
+linear_warmup_steps: 100  # Learning rate warmup steps (reduced for dummy)
+lr_schedule: step  # Learning rate schedule: constant, poly, or step
+lr_schedule_gamma: 0.1  # LR decay factor for step schedule
+
+# Runtime settings
+cudnn_benchmark: True
+compile: False
+amp: True
+enable_grad_scaler: True
+num_workers: 2
+pin_memory: False
+
+# EMA configuration
+ema:
+  enable: True
+  sigma_rels: [0.05, 0.1]
+  update_every: 1
+  checkpoint_every: 50
+  checkpoint_folder: ${hydra:run.dir}/ema_ckpts
+  default_output_sigma: 0.05
+  start: 0  # Start EMA from iteration 0
+
+# Sampling (flow matching)
+sampling:
+  mean: 0.0
+  scale: 1.0
+  min_sigma: 0.0
+  method: euler
+  num_steps: 25
+
+# Classifier-free guidance
+null_condition_probability: 0.1
+cfg_strength: 4.5
+
+# Checkpoint paths for VAE and vocoder
+vae_16k_ckpt: ./weights/v1-16.pth
+vae_44k_ckpt: ./weights/v1-44.pth
+bigvgan_vocoder_ckpt: ./weights/best_netG.pt
+
+# Weights/checkpoint loading
+weights: null
+checkpoint: null
+
+# Hydra configuration
+hydra:
+  run:
+    dir: ./exps/${exp_id}
+  output_subdir: ${now:%Y-%m-%d_%H-%M-%S}-hydra
+
+# Optional features
+use_wandb: True
+enable_email: False

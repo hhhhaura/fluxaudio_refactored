@@ -1,0 +1,116 @@
+# Training configuration for FluxAudio-S with T5+CLAP encoder using Jamendo V1 dataset
+# Usage: python train.py --config-path config --config-name train_fluxaudio_s_t5clap_jamendo_v1.yaml
+
+# Experiment settings
+exp_id: FluxAudio_s_t5clap_jamendo_v1
+debug: False
+seed: 14159265
+
+# Model architecture
+model:
+  name: fluxaudio_s
+  config_path: ./config/models/models.yaml
+  
+# Text encoder
+encoder:
+  name: t5_clap
+  config_path: ./config/encoders/encoders.yaml
+  max_token_length: 77  # Maximum token length for text encoding (training)
+
+# Data configuration - new modular structure
+data:
+  # Primary dataset for latent statistics
+  primary_dataset_path: ./config/datasets/jamendo_v1_t5clap.yaml
+  
+  # Training datasets
+  training_datasets:
+    - path: ./config/datasets/jamendo_v1_t5clap.yaml
+      split: train
+  
+  # Validation dataset
+  validation_dataset:
+    path: ./config/datasets/jamendo_v1_t5clap.yaml
+    split: val
+  
+  # Test dataset
+  test_dataset:
+    path: ./config/datasets/jamendo_v1_t5clap.yaml
+    split: test
+  
+  # Oversampling rates
+  oversample_rates:
+    jamendo_v1_t5clap: 1
+
+# Conditioning concatenation flag
+concat_cond: false  # Set to true for t5_clap_cat encoder (concatenates seq_cond pooled with glob_cond)
+
+# Training hyperparameters
+batch_size: 64
+eval_batch_size: 16
+num_iterations: 200000000
+val_interval: 1000
+eval_interval: 5000
+save_eval_interval: 5000
+
+# Logging and checkpointing intervals
+log_text_interval: 100
+log_extra_interval: 200
+save_weights_interval: 1000
+save_checkpoint_interval: 5000
+save_copy_iterations: [5000, 10000, 20000, 50000, 100000]
+
+# Optimizer
+learning_rate: 1e-4
+weight_decay: 1e-6
+clip_grad_norm: 1.0  # Gradient clipping threshold
+linear_warmup_steps: 1000  # Learning rate warmup steps
+lr_schedule: step  # Learning rate schedule: constant, poly, or step
+lr_schedule_gamma: 0.1  # LR decay factor for step schedule
+
+# Runtime settings
+cudnn_benchmark: True
+compile: False
+amp: True
+enable_grad_scaler: True
+num_workers: 16
+pin_memory: True
+# EMA configuration
+ema:
+  enable: True
+  sigma_rels: [0.05, 0.1]
+  update_every: 1
+  checkpoint_every: 1000
+  checkpoint_folder: ${hydra:run.dir}/ema_ckpts
+  default_output_sigma: 0.05
+  start: 0  # Start EMA from iteration 0
+
+# Sampling (flow matching)
+sampling:
+  mean: 0.0
+  scale: 1.0
+  min_sigma: 0.0
+  method: euler
+  num_steps: 25
+
+# Classifier-free guidance
+null_condition_probability: 0.1
+cfg_strength: 4.5
+
+# Checkpoint paths for VAE and vocoder
+vae_16k_ckpt: ./weights/v1-16.pth
+vae_44k_ckpt: ./weights/v1-44.pth
+bigvgan_vocoder_ckpt: ./weights/best_netG.pt
+
+# Weights/checkpoint loading
+weights: null
+checkpoint: null
+
+# Hydra configuration
+hydra:
+  run:
+    dir: ./exps/${exp_id}
+  output_subdir: ${now:%Y-%m-%d_%H-%M-%S}-hydra
+
+# Optional features
+use_wandb: True
+enable_email: False

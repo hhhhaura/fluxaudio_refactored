@@ -1,0 +1,52 @@
+# Complete evaluation configuration for FluxAudio-S with T5+CLAP encoder
+# Usage: python eval.py --config-path config --config-name eval_fluxaudio_s_t5clap.yaml
+
+# Experiment settings
+exp_id: FluxAudio_s_t5clap_eval
+seed: 42
+
+# Model configuration
+model:
+  name: fluxaudio_s
+  config_path: ./config/models/models.yaml
+  checkpoint: /home/hhhhaura/dmir_lab/FluxAudio/exps/FluxAudio_4_numgpus1_niter100_000_000_fluxaudio_s_t5clap_songdescriber/ema_ckpts/0.100200.pt
+  use_rope: True
+
+# Encoder configuration
+encoder:
+  name: t5_clap
+  config_path: ./config/encoders/encoders.yaml
+  max_token_length: 512  # Maximum token length for text encoding (evaluation - allows longer prompts)
+
+# Dataset configuration
+dataset:
+  config_path: ./config/datasets/jamendo_v1_t5clap.yaml
+
+# Data dimensions (must match encoder configuration)
+# Latent statistics (required for proper normalization)
+latent_mean_path: data/jamendo_v1_t5clap/latent_mean.pt
+latent_std_path: data/jamendo_v1_t5clap/latent_std.pt
+
+# Evaluation parameters
+evaluation:
+  test_set: jamendo_v1_t5clap
+  duration: 10.0
+  gt_cache: data/jamendo_v1_t5clap/test-features
+  eval_batch_size: 16
+
+# Generation settings
+generation:
+  cfg_strength: 4.5
+  num_steps: 25
+  seed: 42
+
+# Output settings
+output_dir: ./output/eval
+full_precision: False  # Use bfloat16 by default
+
+# System settings
+num_workers: 4
+pin_memory: True
+
+# Mini training mode flag
+mini_train: false

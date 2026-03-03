@@ -1,0 +1,23 @@
+# Model Architecture Configurations
+# Define different model sizes and their parameters here
+# Note: seq_cond_dim, seq_cond_seq_len, and glob_cond_dim are defined in encoders.yaml
+fluxaudio_s:
+  latent_dim: 20  # Must match the VAE checkpoint dimension
+  hidden_dim: 448  # 64 * 7 (num_heads)
+  depth: 12
+  fused_depth: 8
+  num_heads: 7
+  latent_seq_len: 312
+  mlp_ratio: 4.0
+  use_rope: false
+
+# You can add more model variants here
+# fluxaudio_m:
+#   latent_dim: 20
+#   hidden_dim: 512
+#   depth: 16
+#   fused_depth: 10
+#   num_heads: 8
+#   latent_seq_len: 312
+#   mlp_ratio: 4.0
+#   use_rope: false
