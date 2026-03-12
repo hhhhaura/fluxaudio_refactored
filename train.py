@@ -73,9 +73,10 @@ def train(cfg: DictConfig):
         
         with open_dict(cfg):
             # Load latent statistics from dataset config
-            if 'latent_mean_path' in primary_dataset_cfg:
+            # Preserve command-line overrides by only setting keys that don't exist
+            if 'latent_mean_path' in primary_dataset_cfg and 'latent_mean' not in cfg.data:
                 cfg.data.latent_mean = primary_dataset_cfg['latent_mean_path']
-            if 'latent_std_path' in primary_dataset_cfg:
+            if 'latent_std_path' in primary_dataset_cfg and 'latent_std' not in cfg.data:
                 cfg.data.latent_std = primary_dataset_cfg['latent_std_path']
     
     # Load and merge model config
@@ -108,12 +109,16 @@ def train(cfg: DictConfig):
     # Merge model and encoder configs into cfg
     with open_dict(cfg):
         # Merge all model config fields into cfg.model
+        # Preserve command-line overrides by only setting keys that don't exist
         for key, value in model_config.items():
-            cfg.model[key] = value
+            if key not in cfg.model:
+                cfg.model[key] = value
         
         # Merge all encoder config fields into cfg.encoder
+        # Preserve command-line overrides by only setting keys that don't exist
         for key, value in encoder_config.items():
-            cfg.encoder[key] = value
+            if key not in cfg.encoder:
+                cfg.encoder[key] = value
         
         # Merge audio encoder checkpoints if available
         if 'audio_encoders' in encoder_configs:
@@ -214,7 +219,8 @@ def train(cfg: DictConfig):
     }) 
 
     # compute and set mean and std
-    latent_mean, latent_std = torch.load(cfg.data.latent_mean), torch.load(cfg.data.latent_std)
+    latent_mean = torch.load(cfg.data.latent_mean, weights_only=True).float()
+    latent_std = torch.load(cfg.data.latent_std, weights_only=True).float()
 
     # construct the trainer (FluxAudio only uses FlowMatching)
     trainer = RunnerFlowMatching(cfg,
@@ -334,15 +340,20 @@ def train(cfg: DictConfig):
     del trainer
     torch.cuda.empty_cache()
 
-    # Synthesize EMA
-    if local_rank == 0:
-        log.info(f'Synthesizing EMA with sigma={cfg.ema.default_output_sigma}')
-        ema_sigma = cfg.ema.default_output_sigma
-        state_dict = synthesize_ema(cfg, ema_sigma, step=None)
-        save_dir = Path(run_dir) / f'{cfg.exp_id}_ema_final.pth'
-        torch.save(state_dict, save_dir)
-        log.info(f'Synthesized EMA saved to {save_dir}!')
-    distributed.barrier()
+    # Synthesize EMA (only if enabled)
+    if cfg.ema.enable:
+        if local_rank == 0:
+            log.info(f'Synthesizing EMA with sigma={cfg.ema.default_output_sigma}')
+            ema_sigma = cfg.ema.default_output_sigma
+            state_dict = synthesize_ema(cfg, ema_sigma, step=None)
+            save_dir = Path(run_dir) / f'{cfg.exp_id}_ema_final.pth'
+            torch.save(state_dict, save_dir)
+            log.info(f'Synthesized EMA saved to {save_dir}!')
+        distributed.barrier()
+    else:
+        if local_rank == 0:
+            log.info('EMA disabled, skipping EMA synthesis')
+        distributed.barrier()
 
     log.info(f'Evaluation: {cfg}')  
     sample(cfg)  

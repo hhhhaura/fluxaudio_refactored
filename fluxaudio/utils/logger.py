@@ -169,14 +169,26 @@ class TensorboardLogger:
         audio_dir.mkdir(exist_ok=True, parents=True)
 
         if it is None:
-            name = f'{tag}.flac'
+            name_flac = f'{tag}.flac'
+            name_wav = f'{tag}.wav'
         else:
-            name = f'{it:09d}_{tag}.flac'
+            name_flac = f'{it:09d}_{tag}.flac'
+            name_wav = f'{it:09d}_{tag}.wav'
 
-        torchaudio.save(audio_dir / name,
-                        waveform.cpu().float(),
+        waveform_cpu = waveform.cpu().float()
+        
+        # Save FLAC version
+        torchaudio.save(audio_dir / name_flac,
+                        waveform_cpu,
                         sample_rate=sample_rate,
                         channels_first=True)
+        
+        # Save WAV version
+        torchaudio.save(audio_dir / name_wav,
+                        waveform_cpu,
+                        sample_rate=sample_rate,
+                        channels_first=True)
+        
         return Path(audio_dir)
 
     def log_spectrogram(

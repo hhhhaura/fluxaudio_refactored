@@ -60,7 +60,6 @@ def expand_dataset_config(dataset_cfg: dict) -> dict:
                 'tag': split_cfg.get('tag', split_name),
                 'eval_gt_cache': split_cfg.get('eval_gt_cache'),
                 'eval_output_subdir': split_cfg.get('eval_output_subdir'),
-                'repa_npz_dir': split_cfg.get('repa_npz_dir'),
             }
     elif 'subsets' in dataset_cfg:
         # Subset-based (e.g., WavCaps): each subset is a separate config
@@ -71,7 +70,6 @@ def expand_dataset_config(dataset_cfg: dict) -> dict:
                 'tag': subset_cfg.get('tag', subset_name),
                 'eval_gt_cache': subset_cfg.get('eval_gt_cache'),
                 'eval_output_subdir': subset_cfg.get('eval_output_subdir'),
-                'repa_npz_dir': subset_cfg.get('repa_npz_dir'),
             }
     
     return expanded
@@ -91,10 +89,7 @@ def load_audio_data(cfg: DictConfig, split_cfg: dict) -> Dataset:
         tsv_path=split_cfg['tsv'],
         concat_cond=cfg.concat_cond,
         data_dim=cfg.data_dim,
-        npz_dir=split_cfg['npz_dir'],
-        repa_npz_dir=split_cfg['repa_npz_dir'],
-        exclude_cls=cfg.get('exclude_cls', False),
-        repa_version=cfg.get('repa_version', 1)
+        npz_dir=split_cfg['npz_dir']
     )
     return dataset
 

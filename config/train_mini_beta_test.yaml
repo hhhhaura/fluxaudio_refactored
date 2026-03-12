@@ -1,0 +1,131 @@
+# Training configuration for Beta Distribution timestep sampling test on mini dataset
+# Usage: python train.py --config-path config --config-name train_mini_beta_test.yaml
+
+# Experiment settings
+exp_id: mini_beta_test
+debug: False
+seed: 14159265
+
+# Model architecture
+model:
+  name: fluxaudio_s
+  config_path: ./config/models/models.yaml
+  enable_repa: true
+  repa_dim: 512
+  
+# Text encoder
+encoder:
+  name: t5_clap
+  config_path: ./config/encoders/encoders.yaml
+
+# Data configuration - using mini dataset
+data:
+  # Primary dataset for latent statistics
+  primary_dataset_path: ./config/datasets/mini_t5clap.yaml
+  
+  # Training datasets
+  training_datasets:
+    - path: ./config/datasets/mini_t5clap.yaml
+      split: train
+  
+  # Validation dataset
+  validation_dataset:
+    path: ./config/datasets/mini_t5clap.yaml
+    split: val
+  
+  # Test dataset
+  test_dataset:
+    path: ./config/datasets/mini_t5clap.yaml
+    split: test
+  
+  # Oversampling rates
+  oversample_rates:
+    mini_t5clap: 1
+
+# Conditioning concatenation flag
+concat_cond: false
+use_repa: true
+use_meanflow: false
+
+# REPA configuration (enabled with normal settings)
+repa:
+  enable: true
+  lambda_repa: 1.0
+  alpha: 2.0
+  repa_weight: 0.1
+  
+# Training hyperparameters - minimal for quick testing
+batch_size: 4
+eval_batch_size: 1
+num_iterations: 100  # Very short test run
+val_interval: 20
+eval_interval: 100
+save_eval_interval: 100
+
+# Logging and checkpointing intervals
+log_text_interval: 10
+log_extra_interval: 20
+save_weights_interval: 100
+save_checkpoint_interval: 100
+save_copy_iterations: []
+
+# Optimizer
+learning_rate: 1e-4
+weight_decay: 1e-6
+clip_grad_norm: 1.0
+linear_warmup_steps: 10
+lr_schedule: constant
+lr_schedule_gamma: 0.1
+
+# Runtime settings
+cudnn_benchmark: True
+compile: False
+amp: True
+enable_grad_scaler: True
+num_workers: 2
+pin_memory: True
+
+# EMA configuration - disabled for quick testing
+ema:
+  enable: False
+  sigma_rels: [0.05]
+  update_every: 1
+  checkpoint_every: 100
+  checkpoint_folder: ${hydra:run.dir}/ema_ckpts
+  default_output_sigma: 0.05
+  start: 0
+
+# Sampling (flow matching)
+sampling:
+  mean: 0.0
+  scale: 1.0
+  min_sigma: 0.0
+  method: euler
+  num_steps: 25
+
+# ⭐ Beta Distribution timestep sampling - ENABLED FOR TESTING
+enable_clap_t_beta_sampling: true  # Enable Beta Distribution sampling
+lambda_beta: 5.0  # λ parameter for α(S) = 1 + λ(1-S)
+
+# Classifier-free guidance
+null_condition_probability: 0.1
+cfg_strength: 4.5
+
+# Checkpoint paths for VAE and vocoder
+vae_16k_ckpt: ./weights/v1-16.pth
+vae_44k_ckpt: ./weights/v1-44.pth
+bigvgan_vocoder_ckpt: ./weights/best_netG.pt
+
+# Weights/checkpoint loading
+weights: null
+checkpoint: null
+
+# Hydra configuration
+hydra:
+  run:
+    dir: ./exps/${exp_id}
+  output_subdir: ${now:%Y-%m-%d_%H-%M-%S}-hydra
+
+# Optional features
+use_wandb: False
+enable_email: False

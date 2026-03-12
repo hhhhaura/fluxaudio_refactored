@@ -1,0 +1,41 @@
+# Jamendo V2 Dataset with T5+CLAP Encoder
+# Music generation dataset with both MF and Qwen captions for text-to-music training
+# V2 includes optimized prompts and REPA (z_t) embeddings
+
+name: jamendo_v2_t5clap
+
+# Encoder configuration
+encoder: t5_clap
+audio_encoder: vae_16k
+
+# Data sources used
+sources:
+  - jamendo_v2
+
+# Audio source directory (for evaluation reference audio)
+audio_path: /home/hhhhaura/dmir_lab/datasets/jamendo/separated_full
+
+# Latent statistics (computed from training data)
+latent_mean_path: data/jamendo_v2/latent_mean.pt
+latent_std_path: data/jamendo_v2/latent_std.pt
+
+# Path templates (use {split} placeholder)
+tsv_template: data/jamendo_v2/{split}-memmap.tsv
+npz_dir_template: data/jamendo_v2/{split}-npz-t5-clap
+
+# Split-specific configurations
+splits:
+  train:
+    tag: train
+    eval_gt_cache: null
+    eval_output_subdir: null
+  
+  val:
+    tag: val
+    eval_gt_cache: data/jamendo_v2/val-features
+    eval_output_subdir: val_outputs
+  
+  test:
+    tag: test
+    eval_gt_cache: data/jamendo_v2/test-features
+    eval_output_subdir: test_outputs

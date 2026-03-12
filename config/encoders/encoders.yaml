@@ -3,48 +3,19 @@
 # Modular design: seq_cond (sequence conditioning) and glob_cond (global conditioning)
 
 cond_encoder_sets:
-  # CLIP: Vision-language aligned text encoding
-  clip:
-    seq_model: "hf-hub:apple/DFN5B-CLIP-ViT-H-14-384"
-    seq_checkpoint: null  # null = trainable encoder
-    tokenizer: "ViT-H-14-378-quickgelu"
-    seq_cond_seq_len: 77  # Sequence length
-    seq_cond_dim: 1024    # Sequence conditioning dimension
-    glob_model: "hf-hub:apple/DFN5B-CLIP-ViT-H-14-384"
-    glob_checkpoint: null  # null = trainable encoder
-    glob_cond_dim: 1024   # Global conditioning dimension
-    empty_string_paths:
-      seq_cond: "./weights/empty_string.pth"
-      glob_cond: "./weights/empty_string.pth"  # Same file for CLIP
-    
-  # T5 only: Pure language understanding with pooled global conditioning
-  t5:
-    seq_model: "google/flan-t5-large"
-    seq_checkpoint: null  # null = trainable encoder
-    seq_cond_seq_len: 77
-    seq_cond_dim: 1024    # T5 sequence embeddings
-    glob_model: "google/flan-t5-large"
-    glob_checkpoint: null  # null = trainable encoder (uses pooled T5)
-    glob_cond_dim: 1024   # T5 mean-pooled embeddings
-    empty_string_paths:
-      seq_cond: "./weights/empty_string_t5.pth"
-      glob_cond: "./weights/empty_string_t5_c.pth"
-    
-  # T5 without global conditioning: Only sequence-level conditioning
-  t5_none:
-    seq_model: "google/flan-t5-large"
-    seq_checkpoint: null  # null = trainable encoder
-    seq_cond_seq_len: 77
-    seq_cond_dim: 1024    # T5 sequence embeddings
-    glob_model: null      # No global conditioning
-    glob_checkpoint: null
-    glob_cond_dim: null   # No global conditioning
-    empty_string_paths:
-      seq_cond: "./weights/empty_string_t5.pth"
-      glob_cond: null
-    
-  # T5 + CLAP: Language understanding + audio-text alignment (most common)
   t5_clap:
+    seq_model: "google/flan-t5-large"
+    seq_checkpoint: null  # null = trainable encoder
+    seq_cond_seq_len: 128
+    seq_cond_dim: 1024    # T5 sequence embeddings
+    glob_model: "HTSAT-base"
+    glob_checkpoint: "/home/hhhhaura/dmir_lab/ICME26-ATTM/v1/weights/music_speech_audioset_epoch_15_esc_89.98.pt"
+    glob_enable_fusion: false
+    glob_cond_dim: 512    # CLAP audio-text embeddings
+    empty_string_paths:
+      seq_cond: "./weights/empty_string_t5_128.pth"
+      glob_cond: "./weights/empty_string_clap_c.pth"
+  t5_clap_small:
     seq_model: "google/flan-t5-large"
     seq_checkpoint: null  # null = trainable encoder
     seq_cond_seq_len: 77
@@ -54,23 +25,9 @@ cond_encoder_sets:
     glob_enable_fusion: false
     glob_cond_dim: 512    # CLAP audio-text embeddings
     empty_string_paths:
-      seq_cond: "./weights/empty_string_t5.pth"
+      seq_cond: "./weights/empty_string_t5_77.pth"
       glob_cond: "./weights/empty_string_clap_c.pth"
-    
-  # T5 + CLAP concatenated: Combined language + audio understanding
-  t5_clap_cat:
-    seq_model: "google/flan-t5-large"
-    seq_checkpoint: null  # null = trainable encoder
-    seq_cond_seq_len: 128
-    seq_cond_dim: 1024    # T5 sequence embeddings
-    glob_model: "HTSAT-base"
-    glob_checkpoint: "./weights/music_speech_audioset_epoch_15_esc_89.98.pt"
-    glob_enable_fusion: false
-    glob_cond_dim: 1536   # 1024 (T5 pooled) + 512 (CLAP)
-    empty_string_paths:
-      seq_cond: "./weights/empty_string_t5.pth"
-      glob_cond: "./weights/empty_string_clap_c.pth"  # Will be concatenated in runner
-
+      
 # Audio encoder/decoder checkpoints
 # These are used for audio latent encoding (VAE) and vocoding (mel-to-waveform)
 audio_encoders:

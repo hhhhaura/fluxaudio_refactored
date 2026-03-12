@@ -12,7 +12,6 @@ model:
 encoder:
   name: t5_clap
   config_path: ./config/encoders/encoders.yaml
-  max_token_length: 77  # Maximum token length for text encoding (inference - allows longer prompts)
 
 # Latent statistics (required for proper normalization)
 latent_mean_path: /home/hhhhaura/dmir_lab/ICME26-ATTM/v1/data/jamendo_v1/latent_mean.pt

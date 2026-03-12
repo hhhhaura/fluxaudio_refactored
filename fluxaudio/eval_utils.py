@@ -42,15 +42,7 @@ class ModelConfig:
             download_model_if_needed(self.bigvgan_16k_path)
 
 
-fluxaudio_s = ModelConfig(model_name='fluxaudio_s', 
-                           model_path=Path('./weights/fluxaudio_s_full.pth'),
-                           vae_path=Path('./weights/v1-16.pth'),
-                           bigvgan_16k_path=Path('./weights/best_netG.pt'),
-                           mode='16k')
 
-all_model_cfg: dict[str, ModelConfig] = {
-    'fluxaudio_s': fluxaudio_s, 
-}
 
 
 def generate_fm(

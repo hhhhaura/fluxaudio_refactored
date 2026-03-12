@@ -6,7 +6,7 @@ def distribute_into_histogram(loss: torch.Tensor,
                               num_bins: int = 25) -> tuple[torch.Tensor, torch.Tensor]:
     loss = loss.detach().flatten()
     t = t.detach().flatten()
-    t = (t * num_bins).long()
+    t = (t * num_bins).long().clamp(0, num_bins - 1)
     hist = torch.zeros(num_bins, device=loss.device)
     count = torch.zeros(num_bins, device=loss.device)
     hist.scatter_add_(0, t, loss)

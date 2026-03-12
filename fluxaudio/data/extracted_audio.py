@@ -23,18 +23,22 @@ class ExtractedAudio(Dataset):
         concat_cond: bool, 
         npz_dir: Union[str, Path],
         data_dim: dict[str, int],
-        repa_npz_dir: Optional[Union[str, Path]],   # if passed, repa features (zs) would be returned
-        exclude_cls: Optional[bool], 
-        repa_version: Optional[int], 
     ):
         super().__init__()
         self.data_dim = data_dim
-        self.df_list = pd.read_csv(tsv_path, sep='\t').to_dict('records') # id, caption
+        df = pd.read_csv(tsv_path, sep='\t')
+        self.df_list = df.to_dict('records') # id, caption, norm_clap (optional)
         self.ids = [str(d['id']) for d in self.df_list]
+        
+        # Check if norm_clap column exists for Beta Distribution sampling
+        self.has_norm_clap = 'norm_clap' in df.columns
+        if self.has_norm_clap:
+            log.info(f'norm_clap column found in TSV - Beta Distribution timestep sampling available')
+        else:
+            log.info(f'norm_clap column not found in TSV - using default timestep sampling')
+        
         npz_files = glob.glob(f"{npz_dir}/*.npz")
         self.concat_cond = concat_cond
-        self.exclude_cls = exclude_cls
-        self.repa_version = repa_version
     
         if self.concat_cond: 
             log.info(f'We will concat the pooled seq_cond and glob_cond for conditioning')
@@ -69,28 +73,11 @@ class ExtractedAudio(Dataset):
             f'{glob_cond_s[-1]} != {self.data_dim["glob_cond_dim"]}'
     
         self.npz_dir = npz_dir
-        if repa_npz_dir != None: 
-            self.repa_npz_dir = repa_npz_dir
-            sample = np.load(f'{repa_npz_dir}/0.npz')
-            repa_npz_files = glob.glob(f"{repa_npz_dir}/*.npz")
-            log.info(f'Loading {len(repa_npz_files)} npz representations from {repa_npz_dir}')
-            es_s = [len(repa_npz_files)] + list(sample['es'].shape)
-            if self.repa_version == 2: 
-                es_s[1] = 65  # ad-hoc 8x downsampling for EAT 
-            elif self.repa_version == 3: 
-                es_s[1] = 1   # we only use cls token for alignment 
-            else: 
-                if self.exclude_cls: 
-                    es_s[1] = es_s[1] - 1
-
-            log.info(f'Loaded es: {es_s}')
-            assert len(repa_npz_files) == len(npz_files), 'Number mismatch between repa npz files and latent npz files'
-            assert es_s[1] == self.data_dim['repa_seq_len'], \
-                f'{es_s[1]} != {self.data_dim["repa_seq_len"]}'
-            assert es_s[-1] == self.data_dim['repa_seq_dim'], \
-                f'{es_s[-1]} != {self.data_dim["repa_seq_dim"]}'
-        else: 
-            self.repa_npz_dir = None
+        
+        # Check if z_t (REPA embeddings) are available in NPZ files
+        if 'z_t' in sample:
+            z_t_shape = sample['z_t'].shape
+            log.info(f'REPA embeddings (z_t) found in NPZ files: {z_t_shape}')
 
     def compute_latent_stats(self) -> tuple[torch.Tensor, torch.Tensor]:
         # !TODO here we may consider load pre-computed latent mean & std
@@ -107,31 +94,25 @@ class ExtractedAudio(Dataset):
 
         out_dict = {
             'id': str(self.df_list[idx]['id']),
-            'a_mean': torch.from_numpy(np_data['mean']), 
-            'a_std': torch.from_numpy(np_data['std']), 
-            'seq_cond': seq_cond, 
-            'glob_cond': glob_cond,
+            'a_mean': torch.from_numpy(np_data['mean']).float(), 
+            'a_std': torch.from_numpy(np_data['std']).float(), 
+            'seq_cond': seq_cond.float(), 
+            'glob_cond': glob_cond.float(),
             'caption': self.df_list[idx]['caption'],
         }
-        if self.repa_npz_dir != None: 
-            repa_npz_path = f'{self.repa_npz_dir}/{self.ids[idx]}.npz'
-            repa_np_data = np.load(repa_npz_path)
-            zs =  torch.from_numpy(repa_np_data['es'])   
-
-            if self.repa_version == 1: 
-                if self.exclude_cls: 
-                    zs = zs[1:,:]
-            if self.repa_version == 2: 
-                z_cls = zs[0]  # (dim)
-                # zs = zs[1:,:].view(64, 8, 768)  
-                zs = F.avg_pool2d(zs[1:,:].unsqueeze(0), 
-                                  kernel_size=(8, 1), 
-                                  stride=(8, 1)).squeeze()  # (64, 768)
-                zs = torch.cat((z_cls.unsqueeze(0), zs), dim=0)
-            elif self.repa_version == 3:  # cls token
-                zs = zs[0].unsqueeze(0)
-                
-            out_dict['zs'] = zs  #!TODO Here field is WRONG for eat features (should be zs)
+        
+        # Load REPA CLAP audio embedding (z_t) if available in NPZ
+        if 'z_t' in np_data:
+            out_dict['z_t'] = torch.from_numpy(np_data['z_t']).float()
+        
+        # Load normalized CLAP score if available for Beta Distribution timestep sampling
+        if self.has_norm_clap and 'norm_clap' in self.df_list[idx]:
+            norm_clap_val = self.df_list[idx]['norm_clap']
+            # Handle potential NaN or missing values
+            if pd.notna(norm_clap_val):
+                out_dict['norm_clap'] = float(norm_clap_val)
+            else:
+                out_dict['norm_clap'] = 0.5  # Default to middle value if missing
 
         return out_dict
 

@@ -1,0 +1,40 @@
+# Mini Dataset with T5+CLAP Encoder for RoPE Testing
+# Small subset of jamendo_v1 for quick validation
+
+name: mini_t5clap
+
+# Encoder configuration
+encoder: t5_clap
+audio_encoder: vae_16k
+
+# Data sources used
+sources:
+  - mini
+
+# Audio source directory (for evaluation reference audio)
+audio_path: /home/hhhhaura/dmir_lab/datasets/jamendo/separated_full
+
+# Latent statistics (copied from jamendo_v1)
+latent_mean_path: /home/hhhhaura/dmir_lab/ICME26-ATTM/v2/data/mini/latent_mean.pt
+latent_std_path: /home/hhhhaura/dmir_lab/ICME26-ATTM/v2/data/mini/latent_std.pt
+
+# Path templates (use {split} placeholder)
+tsv_template: /home/hhhhaura/dmir_lab/ICME26-ATTM/v2/data/mini/{split}-memmap.tsv
+npz_dir_template: /home/hhhhaura/dmir_lab/ICME26-ATTM/v2/data/mini/{split}-npz-t5-clap
+
+# Split-specific configurations
+splits:
+  train:
+    tag: train
+    eval_gt_cache: null
+    eval_output_subdir: null
+  
+  val:
+    tag: val
+    eval_gt_cache: data/mini/val-features
+    eval_output_subdir: val_outputs
+  
+  test:
+    tag: test
+    eval_gt_cache: data/mini/test-features
+    eval_output_subdir: test_outputs

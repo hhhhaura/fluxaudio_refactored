@@ -44,7 +44,9 @@ class FluxAudio(nn.Module):
                  latent_std: Optional[torch.Tensor] = None,
                  empty_seq_cond: Optional[torch.Tensor] = None,
                  empty_glob_cond: Optional[torch.Tensor] = None,
-                 use_rope: bool = False) -> None:
+                 use_rope: bool = False,
+                 enable_repa: bool = False,
+                 repa_dim: int = 512) -> None:
         super().__init__()
 
         self.latent_dim = latent_dim
@@ -53,6 +55,8 @@ class FluxAudio(nn.Module):
         self.hidden_dim = hidden_dim
         self.num_heads = num_heads
         self.use_rope = use_rope
+        self.enable_repa = enable_repa
+        self.repa_dim = repa_dim
         self.mm_depth = depth - fused_depth
 
         self.audio_input_proj = nn.Sequential(
@@ -105,12 +109,23 @@ class FluxAudio(nn.Module):
         assert empty_seq_cond.shape[-1] == seq_cond_dim, f'{empty_seq_cond.shape[-1]} == {seq_cond_dim}'
         assert empty_glob_cond.shape[-1] == glob_cond_dim, f'{empty_glob_cond.shape[-1]} == {glob_cond_dim}'
 
-        self.latent_mean = nn.Parameter(latent_mean.view(1, 1, -1), requires_grad=False)
-        self.latent_std = nn.Parameter(latent_std.view(1, 1, -1), requires_grad=False)
+        self.latent_mean = nn.Parameter(latent_mean.view(1, 1, -1).float(), requires_grad=False)
+        self.latent_std = nn.Parameter(latent_std.view(1, 1, -1).float(), requires_grad=False)
 
-        self.empty_seq_cond = nn.Parameter(empty_seq_cond, requires_grad=False) 
-        self.empty_glob_cond = nn.Parameter(empty_glob_cond, requires_grad=False)
+        self.empty_seq_cond = nn.Parameter(empty_seq_cond.float(), requires_grad=False) 
+        self.empty_glob_cond = nn.Parameter(empty_glob_cond.float(), requires_grad=False)
 
+        # REPA projection head: z_s = Linear(SiLU(Linear(h_s)))
+        if self.enable_repa:
+            self.repa_proj = nn.Sequential(
+                nn.Linear(hidden_dim, hidden_dim),
+                nn.SiLU(),
+                nn.Linear(hidden_dim, repa_dim)
+            )
+            log.info(f"Network: REPA enabled with projection dim={repa_dim}")
+        else:
+            self.repa_proj = None
+            log.info("Network: REPA disabled")
 
         self.initialize_weights()
         if self.use_rope: 
@@ -186,8 +201,22 @@ class FluxAudio(nn.Module):
         return PreprocessedConditions(text_f=seq_cond,
                                         text_f_c=glob_cond)
 
+    def extract_repa_embedding(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Extract REPA reward embedding from hidden states.
+        Args:
+            hidden_states: [B, L, D] hidden states from transformer
+        Returns:
+            z_s: [B, repa_dim] REPA embedding (mean pooled over sequence)
+        """
+        if not self.enable_repa:
+            raise RuntimeError("REPA is not enabled for this model")
+        # Mean pool over sequence dimension
+        h_s = hidden_states.mean(dim=1)  # [B, D]
+        z_s = self.repa_proj(h_s)  # [B, repa_dim]
+        return z_s
+
     def predict_flow(self, latent: torch.Tensor, t: torch.Tensor,
-                     conditions: PreprocessedConditions) -> torch.Tensor:
+                     conditions: PreprocessedConditions, return_repa: bool = False):
         assert latent.shape[1] == self._latent_seq_len, f'{latent.shape=} {self._latent_seq_len=}'
 
         text_f = conditions.text_f
@@ -205,13 +234,18 @@ class FluxAudio(nn.Module):
         for block in self.fused_blocks:
             latent = block(latent, extended_c, self.latent_rot)
 
-        flow = self.final_layer(latent, extended_c)
-        return flow
+        # Extract REPA embedding before final layer if requested
+        if return_repa and self.enable_repa:
+            z_s = self.extract_repa_embedding(latent)
+            flow = self.final_layer(latent, extended_c)
+            return flow, z_s
+        else:
+            flow = self.final_layer(latent, extended_c)
+            return flow
 
-    def forward(self, latent: torch.Tensor, text_f: torch.Tensor, text_f_c: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    def forward(self, latent: torch.Tensor, text_f: torch.Tensor, text_f_c: torch.Tensor, t: torch.Tensor, return_repa: bool = False):
         conditions = self.preprocess_conditions(text_f, text_f_c)
-        flow = self.predict_flow(latent, t, conditions)
-        return flow
+        return self.predict_flow(latent, t, conditions, return_repa=return_repa)
 
     def get_empty_string_sequence(self, bs: int) -> tuple[torch.Tensor, torch.Tensor]:
         return self.empty_seq_cond.unsqueeze(0).expand(bs, -1, -1), \

@@ -28,16 +28,13 @@ splits:
     tag: train
     eval_gt_cache: null
     eval_output_subdir: null
-    repa_npz_dir: null
   
   val:
     tag: val
     eval_gt_cache: data/jamendo_v1/val-features
     eval_output_subdir: val_outputs
-    repa_npz_dir: null
   
   test:
     tag: test
     eval_gt_cache: data/jamendo_v1/test-features
     eval_output_subdir: test_outputs
-    repa_npz_dir: null

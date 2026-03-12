@@ -1,48 +1,58 @@
-# Training configuration for FluxAudio-S with T5+CLAP encoder using Jamendo V1 dataset
-# Usage: python train.py --config-path config --config-name train_fluxaudio_s_t5clap_jamendo_v1.yaml
+# Training configuration for FluxAudio-S with T5+CLAP encoder using Jamendo V2 dataset
+# Usage: python train.py --config-path config --config-name train_fluxaudio_s_t5clap_jamendo_v2.yaml
 
 # Experiment settings
-exp_id: FluxAudio_s_t5clap_jamendo_v1
+exp_id: FluxAudio_s_t5clap_jamendo_v2
 debug: False
 seed: 14159265
 
 # Model architecture
 model:
-  name: fluxaudio_s
+  name: fluxaudio_s_rope
   config_path: ./config/models/models.yaml
+  enable_repa: true
+  repa_dim: 512
   
 # Text encoder
 encoder:
   name: t5_clap
   config_path: ./config/encoders/encoders.yaml
-  max_token_length: 77  # Maximum token length for text encoding (training)
 
 # Data configuration - new modular structure
 data:
   # Primary dataset for latent statistics
-  primary_dataset_path: ./config/datasets/jamendo_v1_t5clap.yaml
+  primary_dataset_path: ./config/datasets/jamendo_v2_t5clap.yaml
   
   # Training datasets
   training_datasets:
-    - path: ./config/datasets/jamendo_v1_t5clap.yaml
+    - path: ./config/datasets/jamendo_v2_t5clap.yaml
       split: train
   
   # Validation dataset
   validation_dataset:
-    path: ./config/datasets/jamendo_v1_t5clap.yaml
+    path: ./config/datasets/jamendo_v2_t5clap.yaml
     split: val
   
   # Test dataset
   test_dataset:
-    path: ./config/datasets/jamendo_v1_t5clap.yaml
+    path: ./config/datasets/jamendo_v2_t5clap.yaml
     split: test
   
   # Oversampling rates
   oversample_rates:
-    jamendo_v1_t5clap: 1
+    jamendo_v2_t5clap: 1
 
 # Conditioning concatenation flag
 concat_cond: false  # Set to true for t5_clap_cat encoder (concatenates seq_cond pooled with glob_cond)
+use_repa: true
+use_meanflow: false
+
+# REPA configuration
+repa:
+  enable: true
+  lambda_repa: 1.0
+  alpha: 2.0
+  repa_weight: 0.1
 
 # Training hyperparameters
 batch_size: 64
@@ -91,6 +101,10 @@ sampling:
   min_sigma: 0.0
   method: euler
   num_steps: 25
+
+# Beta Distribution timestep sampling
+enable_clap_t_beta_sampling: true  # Enable Beta Distribution sampling
+lambda_beta: 2.0  # λ parameter for α(S) = 1 + λ(1-S)
 
 # Classifier-free guidance
 null_condition_probability: 0.1

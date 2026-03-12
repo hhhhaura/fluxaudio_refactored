@@ -10,6 +10,20 @@ fluxaudio_s:
   latent_seq_len: 312
   mlp_ratio: 4.0
   use_rope: false
+  enable_repa: false
+  repa_dim: 512
+
+fluxaudio_s_rope:
+  latent_dim: 20  # Must match the VAE checkpoint dimension
+  hidden_dim: 448  # 64 * 7 (num_heads)
+  depth: 12
+  fused_depth: 8
+  num_heads: 7
+  latent_seq_len: 312
+  mlp_ratio: 4.0
+  use_rope: true
+  enable_repa: true
+  repa_dim: 512
 
 # You can add more model variants here
 # fluxaudio_m:

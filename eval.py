@@ -8,7 +8,8 @@ from pathlib import Path
 import torch
 import torchaudio
 import yaml
-from fluxaudio.eval_utils import (ModelConfig, all_model_cfg, generate_fm, setup_eval_logging)
+from fluxaudio.eval_utils import (generate_fm, setup_eval_logging)
+from fluxaudio.model.sequence_config import CONFIG_16K
 from fluxaudio.model.flow_matching import FlowMatching
 from fluxaudio.model.networks import FluxAudio, get_flux_audio
 from fluxaudio.model.utils.features_utils import FeaturesUtils
@@ -60,7 +61,6 @@ def main():
         raise ValueError('Config file must contain "encoder" section')
     encoder_name = config['encoder']['name']
     encoder_config_path = config['encoder']['config_path']
-    max_token_length = config['encoder'].get('max_token_length', 128)  # Default to 128 if not specified
     
     # Dataset configuration
     dataset_config_path = None
@@ -92,11 +92,9 @@ def main():
     full_precision = config.get('full_precision', False)
     vram_reserve_ratio = config.get('vram_reserve_ratio', 0.0)
     
-    # Check if model exists in predefined configs
-    if model_name not in all_model_cfg:
-        raise ValueError(f'Unknown model: {model_name}')
-    model: ModelConfig = all_model_cfg[model_name]
-    seq_cfg = model.seq_cfg  
+
+    seq_cfg = CONFIG_16K  # we only support 16k for now
+    mode = '16k'
 
     output_dir = output_dir.expanduser()
 
@@ -285,15 +283,21 @@ def main():
         **encoder_config  # Merge all encoder config parameters
     })
     
-    feature_utils = FeaturesUtils(tod_vae_ckpt=model.vae_path,
+    # Load audio encoder paths from encoder config (matching training code)
+    if 'audio_encoders' not in encoder_configs:
+        raise ValueError(f"'audio_encoders' not found in {encoder_config_path}")
+    audio_encoders = encoder_configs['audio_encoders']
+    vae_path = audio_encoders['vae_16k']
+    bigvgan_path = audio_encoders['bigvgan_vocoder']
+    
+    feature_utils = FeaturesUtils(tod_vae_ckpt=vae_path,
                                   enable_conditions=True,
                                   encoder_name=encoder_name,
                                   encoder_config_path=None,  # Don't load from file
                                   encoder_config=encoder_cfg_dict,  # Pass merged config directly
-                                  mode=model.mode,
-                                  bigvgan_vocoder_ckpt=model.bigvgan_16k_path,
-                                  need_vae_encoder=False,
-                                  max_token_length=max_token_length)
+                                  mode=mode,
+                                  bigvgan_vocoder_ckpt=bigvgan_path,
+                                  need_vae_encoder=False)
     feature_utils = feature_utils.to(device, dtype).eval()
 
     seq_cfg.duration = duration

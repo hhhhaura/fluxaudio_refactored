@@ -57,12 +57,8 @@ class FeaturesUtils(nn.Module):
         need_vae_encoder: bool = True,
         encoder_config_path: Optional[str] = None,
         encoder_config: Optional[dict] = None,  # NEW: Accept merged config directly
-        max_token_length: int = 128,  # Maximum token length for text encoding
     ):
         super().__init__()
-        
-        # Store max token length for text encoding
-        self.max_token_length = max_token_length
         
         # Use provided encoder_config if available, otherwise load from file
         if encoder_config is not None:
@@ -71,6 +67,13 @@ class FeaturesUtils(nn.Module):
         else:
             # Fallback to loading from file (for backward compatibility)
             self.encoder_configs = load_encoder_config(encoder_config_path)
+        
+        # Extract seq_cond_seq_len from encoder config (used for tokenization max_length)
+        encoder_dict_key = 'cond_encoder_sets' if 'cond_encoder_sets' in self.encoder_configs else 'encoders'
+        if encoder_name in self.encoder_configs[encoder_dict_key]:
+            self.max_token_length = self.encoder_configs[encoder_dict_key][encoder_name].get('seq_cond_seq_len', 128)
+        else:
+            self.max_token_length = 128  # Fallback default
         
         if enable_conditions:
             self.encoder_name = encoder_name

@@ -20,7 +20,7 @@ from fluxaudio.model.networks import get_flux_audio
 from fluxaudio.model.sequence_config import CONFIG_16K, CONFIG_44K
 from fluxaudio.model.utils.features_utils import FeaturesUtils
 from fluxaudio.model.utils.parameter_groups import get_parameter_groups
-from fluxaudio.model.utils.sample_utils import log_normal_sample
+from fluxaudio.model.utils.sample_utils import log_normal_sample, beta_distribution_sample
 from fluxaudio.utils.dist_utils import (info_if_rank_zero, local_rank, string_if_rank_zero)
 from fluxaudio.utils.log_integrator import Integrator
 from fluxaudio.utils.logger import TensorboardLogger
@@ -43,6 +43,21 @@ class RunnerFlowMatching:
         self.for_training = for_training
         self.cfg = cfg
         self.use_wandb = cfg.get("use_wandb", False)
+        
+        # REPA configuration
+        self.enable_repa = cfg.get('repa', {}).get('enable', False)
+        if self.enable_repa:
+            self.repa_lambda = cfg.repa.get('lambda_repa', 1.0)
+            self.repa_alpha = cfg.repa.get('alpha', 2.0)
+            self.repa_weight = cfg.repa.get('repa_weight', 0.1)
+        
+        # Beta Distribution timestep sampling configuration
+        self.enable_clap_t_beta_sampling = cfg.get('enable_clap_t_beta_sampling', False)
+        if self.enable_clap_t_beta_sampling:
+            self.lambda_beta = cfg.get('lambda_beta', 5.0)
+            log.info(f'Beta Distribution timestep sampling enabled with lambda_beta={self.lambda_beta}')
+        else:
+            self.lambda_beta = None
 
         if self.use_wandb and local_rank == 0: 
             wandb.init(
@@ -66,13 +81,22 @@ class RunnerFlowMatching:
         glob_cond_path = empty_string_paths.glob_cond
         
         # Load sequence conditioning empty string features
-        empty_seq_cond = torch.load(seq_cond_path, weights_only=True)[0].squeeze(0)
+        empty_seq_cond = torch.load(seq_cond_path, weights_only=True)
+        if isinstance(empty_seq_cond, list):
+            empty_seq_cond = empty_seq_cond[0]
         log.info(f'Loading empty string seq_cond from {seq_cond_path}')
+        log.info(f'Empty seq_cond shape: {empty_seq_cond.shape}')
         
         # Load global conditioning empty string features (if applicable)
         if glob_cond_path is not None:
-            empty_glob_cond = torch.load(glob_cond_path, weights_only=True)[0].squeeze(0)
+            empty_glob_cond = torch.load(glob_cond_path, weights_only=True)
+            if isinstance(empty_glob_cond, list):
+                empty_glob_cond = empty_glob_cond[0]
+            # Ensure glob_cond is 1D [dim] not 2D [1, dim]
+            if empty_glob_cond.dim() > 1:
+                empty_glob_cond = empty_glob_cond.squeeze(0)
             log.info(f'Loading empty string glob_cond from {glob_cond_path}')
+            log.info(f'Empty glob_cond shape: {empty_glob_cond.shape}')
         else:
             empty_glob_cond = None
             log.info('No global conditioning for this encoder')
@@ -87,7 +111,7 @@ class RunnerFlowMatching:
         
         # Add model architecture parameters from cfg.model
         for key in ['latent_dim', 'hidden_dim', 'depth', 'fused_depth', 
-                    'num_heads', 'mlp_ratio', 'latent_seq_len', 'use_rope']:
+                    'num_heads', 'mlp_ratio', 'latent_seq_len', 'use_rope', 'enable_repa', 'repa_dim']:
             if hasattr(cfg.model, key):
                 model_kwargs[key] = getattr(cfg.model, key)
         
@@ -100,7 +124,8 @@ class RunnerFlowMatching:
                                           config_path=None,  # Don't load from file, use merged config
                                           **model_kwargs).cuda(),
                            device_ids=[local_rank],
-                           broadcast_buffers=False)
+                           broadcast_buffers=False,
+                           find_unused_parameters=False)
 
         self.fm = FlowMatching(cfg.sampling.min_sigma,
                                inference_mode=cfg.sampling.method,
@@ -133,9 +158,6 @@ class RunnerFlowMatching:
         # Pass merged encoder config directly
         if hasattr(cfg, 'encoder'):
             encoder_kwargs['encoder_config'] = cfg.encoder
-            # Pass max_token_length if specified in encoder config
-            if hasattr(cfg.encoder, 'max_token_length'):
-                encoder_kwargs['max_token_length'] = cfg.encoder.max_token_length
         
         # Get audio encoder checkpoints from merged audio_encoders config
         audio_mode = cfg.get('audio_encoder_mode', '16k')
@@ -237,6 +259,8 @@ class RunnerFlowMatching:
         text_f_c: torch.Tensor, 
         a_mean: torch.Tensor,
         a_std: torch.Tensor,
+        z_t: Optional[torch.Tensor] = None,
+        norm_clap: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         a_randn = torch.empty_like(a_mean).normal_(generator=self.rng)
         x1 = a_mean + a_std * a_randn
@@ -244,10 +268,16 @@ class RunnerFlowMatching:
 
         x1 = self.network.module.normalize(x1)
 
-        t = log_normal_sample(x1,
-                              generator=self.rng,
-                              m=self.log_normal_sampling_mean,
-                              s=self.log_normal_sampling_scale)
+        # Sample timesteps using Beta Distribution if enabled and norm_clap available
+        if self.enable_clap_t_beta_sampling and norm_clap is not None:
+            t = beta_distribution_sample(norm_clap,
+                                        generator=self.rng,
+                                        lambda_beta=self.lambda_beta)
+        else:
+            t = log_normal_sample(x1,
+                                  generator=self.rng,
+                                  m=self.log_normal_sampling_mean,
+                                  s=self.log_normal_sampling_scale)
         x0, x1, xt, [text_f, text_f_c] = self.fm.get_x0_xt_c(x1,
                                                  t,
                                                  Cs=[text_f, text_f_c],
@@ -260,9 +290,41 @@ class RunnerFlowMatching:
         null_text_c = (samples < self.null_condition_probability)
         text_f_c[null_text_c] = self.network.module.empty_glob_cond  
 
-        pred_v = self.network(xt, text_f, text_f_c, t)
-        loss = self.fm.loss(pred_v, x0, x1)
-        mean_loss = loss.mean()
+        # Forward pass with optional REPA embedding extraction
+        if self.enable_repa and z_t is not None:
+            result = self.network(xt, text_f, text_f_c, t, return_repa=True)
+            pred_v, z_s = result
+            
+            # Compute flow matching loss
+            flow_loss = self.fm.loss(pred_v, x0, x1)  # [B]
+            
+            # Compute REPA-weighted loss
+            total_loss, repa_loss, time_weights = self.fm.compute_repa_weighted_loss(
+                flow_loss, z_s, z_t, t,
+                lambda_repa=self.repa_lambda,
+                alpha=self.repa_alpha,
+                repa_weight=self.repa_weight
+            )
+            
+            loss = total_loss
+            mean_loss = loss.mean()
+            
+            # Store REPA metrics for logging
+            self.last_flow_loss = flow_loss.mean().item()
+            self.last_repa_loss = repa_loss.mean().item()
+            self.last_time_weight = time_weights.mean().item()
+            self.last_weighted_repa_loss = (self.repa_weight * time_weights * repa_loss).mean().item()
+        else:
+            pred_v = self.network(xt, text_f, text_f_c, t)
+            loss = self.fm.loss(pred_v, x0, x1)
+            mean_loss = loss.mean()
+            
+            # Set REPA metrics to None when not using REPA
+            self.last_flow_loss = mean_loss.item()
+            self.last_repa_loss = None
+            self.last_time_weight = None
+            self.last_weighted_repa_loss = None
+            
         return x1, loss, mean_loss, t
 
     def val_fn(
@@ -270,13 +332,21 @@ class RunnerFlowMatching:
         text_f: torch.Tensor,
         text_f_c: torch.Tensor, 
         x1: torch.Tensor,
+        norm_clap: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         bs = x1.shape[0]
         x1 = self.network.module.normalize(x1)
-        t = log_normal_sample(x1,
-                              generator=self.rng,
-                              m=self.log_normal_sampling_mean,
-                              s=self.log_normal_sampling_scale)
+        
+        # Sample timesteps using Beta Distribution if enabled and norm_clap available
+        if self.enable_clap_t_beta_sampling and norm_clap is not None:
+            t = beta_distribution_sample(norm_clap,
+                                        generator=self.rng,
+                                        lambda_beta=self.lambda_beta)
+        else:
+            t = log_normal_sample(x1,
+                                  generator=self.rng,
+                                  m=self.log_normal_sampling_mean,
+                                  s=self.log_normal_sampling_scale)
         x0, x1, xt, [text_f, text_f_c] = self.fm.get_x0_xt_c(x1,
                                                  t,
                                                  Cs=[text_f, text_f_c],
@@ -306,14 +376,40 @@ class RunnerFlowMatching:
             text_f_c = data['glob_cond'].cuda(non_blocking=True)
             a_mean = data['a_mean'].cuda(non_blocking=True)
             a_std = data['a_std'].cuda(non_blocking=True)
+            
+            # Extract REPA target embeddings if available
+            z_t = None
+            if self.enable_repa and 'z_t' in data:
+                z_t = data['z_t'].cuda(non_blocking=True)
+            
+            # Extract normalized CLAP scores if available for Beta Distribution sampling
+            norm_clap = None
+            if self.enable_clap_t_beta_sampling and 'norm_clap' in data:
+                norm_clap = data['norm_clap']
+                if isinstance(norm_clap, list):
+                    norm_clap = torch.tensor(norm_clap, device='cuda', dtype=torch.float32)
+                elif not isinstance(norm_clap, torch.Tensor):
+                    norm_clap = torch.tensor(norm_clap, device='cuda', dtype=torch.float32)
+                else:
+                    norm_clap = norm_clap.cuda(non_blocking=True).float()
 
             self.log.data_timer.end()
             if it % self.log_extra_interval == 0:
                 unmasked_text_f = text_f.clone()
                 unmasked_text_f_c = text_f_c.clone()
-            x1, loss, mean_loss, t = self.train_fn(text_f, text_f_c, a_mean, a_std)
+            x1, loss, mean_loss, t = self.train_fn(text_f, text_f_c, a_mean, a_std, z_t, norm_clap)
 
             self.train_integrator.add_dict({'loss': mean_loss})
+            
+            # Log flow loss separately (always available)
+            if hasattr(self, 'last_flow_loss'):
+                self.train_integrator.add_scalar('flow_loss', self.last_flow_loss)
+            
+            # Log REPA metrics if enabled and available
+            if self.enable_repa and hasattr(self, 'last_repa_loss') and self.last_repa_loss is not None:
+                self.train_integrator.add_scalar('repa_loss', self.last_repa_loss)
+                self.train_integrator.add_scalar('repa_time_weight', self.last_time_weight)
+                self.train_integrator.add_scalar('weighted_repa_loss', self.last_weighted_repa_loss)
 
         if it % self.log_text_interval == 0 and it != 0:
             lr = self.scheduler.get_last_lr()[0]
@@ -322,14 +418,23 @@ class RunnerFlowMatching:
             self.train_integrator.finalize('train', it)
             self.train_integrator.reset_except_hooks()
 
-            if self.use_wandb and local_rank == 0: 
-                wandb.log(
-                    {
-                        "lr": lr,
-                        "train/loss": mean_loss.detach().float()
-                    },
-                    step=it
-                )
+            if self.use_wandb and local_rank == 0:
+                wandb_dict = {
+                    "lr": lr,
+                    "train/loss": mean_loss.detach().float()
+                }
+                
+                # Add flow loss
+                if hasattr(self, 'last_flow_loss'):
+                    wandb_dict["train/flow_loss"] = self.last_flow_loss
+                
+                # Add REPA metrics if available
+                if self.enable_repa and hasattr(self, 'last_repa_loss') and self.last_repa_loss is not None:
+                    wandb_dict["train/repa_loss"] = self.last_repa_loss
+                    wandb_dict["train/repa_time_weight"] = self.last_time_weight
+                    wandb_dict["train/weighted_repa_loss"] = self.last_weighted_repa_loss
+                
+                wandb.log(wandb_dict, step=it)
 
         self.optimizer.zero_grad(set_to_none=True)
         if self.enable_grad_scaler:
@@ -411,9 +516,20 @@ class RunnerFlowMatching:
 
             a_randn = torch.empty_like(a_mean).normal_(generator=self.rng)
             x1 = a_mean + a_std * a_randn
+            
+            # Extract normalized CLAP scores if available for Beta Distribution sampling
+            norm_clap = None
+            if self.enable_clap_t_beta_sampling and 'norm_clap' in data:
+                norm_clap = data['norm_clap']
+                if isinstance(norm_clap, list):
+                    norm_clap = torch.tensor(norm_clap, device='cuda', dtype=torch.float32)
+                elif not isinstance(norm_clap, torch.Tensor):
+                    norm_clap = torch.tensor(norm_clap, device='cuda', dtype=torch.float32)
+                else:
+                    norm_clap = norm_clap.cuda(non_blocking=True).float()
 
             self.log.data_timer.end()
-            loss, mean_loss, t = self.val_fn(text_f.clone(), text_f_c.clone(), x1)
+            loss, mean_loss, t = self.val_fn(text_f.clone(), text_f_c.clone(), x1, norm_clap)
 
             self.val_integrator.add_binned_tensor('binned_loss', loss, t)
             self.val_integrator.add_dict({'loss': mean_loss})
@@ -499,6 +615,20 @@ class RunnerFlowMatching:
                         audio_length=10)
                 
                 # Check if ground truth cache exists (skip eval for dummy data)
+                if data_cfg.gt_cache is None:
+                    self.log.info('Ground truth cache not configured (gt_cache is None), skipping evaluation metrics')
+                    distributed.barrier()
+                    # Still need to restore models even if skipping eval
+                    if local_rank == 0:
+                        self.log.info('Restoring training model to GPU...')
+                    self.network.module.to(cuda_device)
+                    self.features.to(cuda_device)
+                    torch.cuda.empty_cache()
+                    distributed.barrier()
+                    if local_rank == 0:
+                        self.log.info('Training model restored to GPU')
+                    return None
+                
                 gt_cache_path = Path(data_cfg.gt_cache)
                 if not gt_cache_path.exists() or not (gt_cache_path / 'pann_features.pth').exists():
                     self.log.info(f'Ground truth cache not found at {gt_cache_path}, skipping evaluation metrics')
@@ -693,10 +823,35 @@ class RunnerFlowMatching:
 
     def load_weights(self, path):
         map_location = 'cuda:%d' % local_rank
-        src_dict = torch.load(path, map_location={'cuda:0': map_location}, weights_only=True)
+        checkpoint = torch.load(path, map_location={'cuda:0': map_location}, weights_only=True)
 
         self.log.info(f'Importing network weights from {path}...')
-        self.load_weights_in_memory(src_dict)
+        
+        # Handle different checkpoint formats (matching infer.py logic)
+        # 1. Full training checkpoint: {'it': ..., 'weights': {...}, 'optimizer': ..., 'ema': ...}
+        # Prefer EMA weights if available (better quality)
+        if 'ema' in checkpoint and checkpoint['ema'] is not None:
+            self.log.info('Detected full training checkpoint with EMA - extracting EMA weights')
+            ema_state = checkpoint['ema']
+            # PostHocEMA stores model weights with 'ema_model.' prefix in its state dict
+            # Extract all keys that start with 'ema_model.' and strip the prefix
+            ema_model_keys = {k: v for k, v in ema_state.items() if k.startswith('ema_model.')}
+            if ema_model_keys:
+                checkpoint = {k.replace('ema_model.', ''): v for k, v in ema_model_keys.items()}
+                self.log.info(f'Extracted {len(checkpoint)} EMA model weights')
+            else:
+                self.log.warning('EMA state found but no ema_model. keys - falling back to regular weights')
+                checkpoint = checkpoint['weights']
+        elif 'weights' in checkpoint:
+            self.log.info('Detected full training checkpoint format - extracting weights (no EMA available)')
+            checkpoint = checkpoint['weights']
+        
+        # 2. Standalone EMA checkpoints may also have 'ema_model.' prefix - strip it
+        if any(k.startswith('ema_model.') for k in checkpoint.keys()):
+            self.log.info('Detected standalone EMA checkpoint format - stripping ema_model. prefix')
+            checkpoint = {k.replace('ema_model.', ''): v for k, v in checkpoint.items() if k.startswith('ema_model.')}
+        
+        self.load_weights_in_memory(checkpoint)
 
     def weights(self):
         return self.network.module.state_dict()

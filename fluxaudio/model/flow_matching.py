@@ -2,6 +2,7 @@ import logging
 from typing import Callable, Optional
 
 import torch
+import torch.nn.functional as F
 from torchdiffeq import odeint
 
 log = logging.getLogger()
@@ -44,7 +45,80 @@ class FlowMatching:
         else:
             target_v = x1 - x0 
         return (predicted_v - target_v).pow(2).mean(dim=reduce_dim)
-
+    def repa_loss(self, z_s: torch.Tensor, z_t: torch.Tensor) -> torch.Tensor:
+        """Compute REPA cosine similarity loss.
+        
+        L_REPA = 1 - (z_s · z_t) / (||z_s|| ||z_t||)
+        
+        Args:
+            z_s: [B, D] predicted reward embeddings from model
+            z_t: [B, D] target reward embeddings from dataset
+        Returns:
+            loss: [B] per-sample REPA loss (not reduced over batch)
+        """
+        # Normalize embeddings
+        z_s_norm = F.normalize(z_s, p=2, dim=-1)
+        z_t_norm = F.normalize(z_t, p=2, dim=-1)
+        
+        # Cosine similarity
+        cos_sim = (z_s_norm * z_t_norm).sum(dim=-1)  # [B]
+        
+        # REPA loss: 1 - cosine_similarity
+        loss = 1.0 - cos_sim
+        return loss
+    
+    def repa_time_weight(self, t: torch.Tensor, lambda_repa: float = 1.0, alpha: float = 2.0) -> torch.Tensor:
+        """Compute time-dependent weighting for REPA.
+        
+        w(t) = λ * (1 - t)^α
+        
+        Args:
+            t: [B] timesteps in [0, 1]
+            lambda_repa: scaling factor λ
+            alpha: power factor α (higher = more weight on early timesteps)
+        Returns:
+            weights: [B] per-sample time-dependent weights
+        """
+        return lambda_repa * torch.pow(1.0 - t, alpha)
+    def compute_repa_weighted_loss(self, 
+                                    flow_loss: torch.Tensor,
+                                    z_s: torch.Tensor, 
+                                    z_t: torch.Tensor,
+                                    t: torch.Tensor,
+                                    lambda_repa: float = 1.0,
+                                    alpha: float = 2.0,
+                                    repa_weight: float = 0.1) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Combine flow matching loss with REPA-weighted loss.
+        
+        Total loss = flow_loss + repa_weight * w(t) * L_REPA
+        
+        Args:
+            flow_loss: [B] flow matching loss per sample
+            z_s: [B, D] predicted reward embeddings
+            z_t: [B, D] target reward embeddings
+            t: [B] timesteps
+            lambda_repa: λ parameter for time weighting
+            alpha: α parameter for time weighting
+            repa_weight: weight for REPA loss term
+        Returns:
+            total_loss: [B] combined loss per sample
+            repa_loss: [B] REPA loss per sample (for logging)
+            time_weights: [B] time-dependent weights (for logging)
+        """
+        # Compute REPA loss
+        repa_loss = self.repa_loss(z_s, z_t)  # [B]
+        
+        # Compute time-dependent weights
+        time_weights = self.repa_time_weight(t, lambda_repa, alpha)  # [B]
+        
+        # Weighted REPA loss
+        weighted_repa_loss = repa_weight * time_weights * repa_loss
+        
+        # Total loss
+        total_loss = flow_loss + weighted_repa_loss
+        
+        return total_loss, repa_loss, time_weights
+    
     def get_x0_xt_c(
         self,
         x1: torch.Tensor,
